@@ -663,7 +663,7 @@
         0,
         "redistribute (any LoRA)",
         1,
-        true,
+        false,
         ""
       ]
     },
