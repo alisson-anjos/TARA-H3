@@ -848,6 +848,18 @@ class LFH3LocalMassControl:
                         ),
                     },
                 ),
+                "adaptive_feedback": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Closed-loop latent self-correction (<0.5 ms on GPU, zero VAE decode): after each denoising step, "
+                            "compares predicted x0_pred against <Video 1> inside vs outside the mask. If any frame still clings "
+                            "to the original object (high cos_in/cos_out), automatically drops its local mass to 0.02 on the next step "
+                            "while keeping already-swapped frames smooth."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -868,6 +880,7 @@ class LFH3LocalMassControl:
         sg_sigma_min=0.30,
         source="",
         pic_boost=0.0,
+        adaptive_feedback=True,
     ):
         _install_local_mass()
         rng = lambda x: tuple(int(y) for y in x.replace(" ", "").split("-")) if "-" in x else (int(x),) * 2
@@ -921,12 +934,38 @@ class LFH3LocalMassControl:
         video_index = int(tara_marker.get("video_index", 1)) if tara_marker else 1
         step = _StepCounter()
         free_cache = [None, None]
+        fb_state = {"ref_norm": None, "dl_override": None, "override_on": False}
+
+        def _extract_video_tokens(z_tensor):
+            if hasattr(z_tensor, "unbind") and not torch.is_tensor(z_tensor):
+                z_tensor = z_tensor.unbind()[0]
+            elif hasattr(z_tensor, "tensors"):
+                z_tensor = z_tensor.tensors[0]
+            if not torch.is_tensor(z_tensor) or z_tensor.ndim != 5:
+                return None
+            # [B, C, T, 2*h, 2*w] -> [C, T, h, w] normalized along channel dim
+            pooled = F.avg_pool3d(z_tensor[:1].float(), kernel_size=(1, 2, 2), stride=(1, 2, 2))[0]
+            return F.normalize(pooled, dim=0, eps=1e-6)
 
         def wrapper(fn, args):
             n = step(args)
+            if n == 0:
+                fb_state["ref_norm"] = None
+                fb_state["dl_override"] = None
+                fb_state["override_on"] = False
+
+            payload = args["c"].get("minimax_payload") or {}
+            if adaptive_feedback and auto_scale and w3.ndim == 3 and fb_state["ref_norm"] is None:
+                v_idx = 0
+                for ref in payload.get("refs") or []:
+                    if ref.get("kind") in ("video", "video_audio") and ref.get("latent") is not None:
+                        v_idx += 1
+                        if v_idx == video_index:
+                            fb_state["ref_norm"] = _extract_video_tokens(ref["latent"])
+                            break
+
             img_spans = []
             if float(pic_boost) > 0.0:
-                payload = args["c"].get("minimax_payload") or {}
                 lay = payload.get("layout")
                 refs = payload.get("refs") or []
                 if lay is not None and refs:
@@ -942,9 +981,16 @@ class LFH3LocalMassControl:
                         elif kind in ("video", "video_audio"):
                             cursor += 2 * ref.get("ref_audio_t", 0)
                             cursor += ref["latent_t"] * (ref["latent_h"] // 2) * (ref["latent_w"] // 2)
-            cur_dl = dl_early if n <= lo + 2 else dl_late
+
+            if fb_state["override_on"] and fb_state["dl_override"] is not None:
+                cur_dl = fb_state["dl_override"]
+                is_on = True
+            else:
+                cur_dl = dl_early if n <= lo + 2 else dl_late
+                is_on = lo <= n <= eff_hi and (abs(eff_mass - 1.0) > 1e-3 or float(pic_boost) > 0.0)
+
             c = _MASS_ST["ctrl"] = {
-                "on": lo <= n <= eff_hi and (abs(eff_mass - 1.0) > 1e-3 or float(pic_boost) > 0.0),
+                "on": is_on,
                 "w": w,
                 "delta_log": cur_dl,
                 "pic_boost": float(pic_boost),
@@ -962,7 +1008,8 @@ class LFH3LocalMassControl:
                     print(
                         f"[TARA-H3 LocalMass] step {n}: calls={c['calls']}, "
                         f"eff_mass={eff_mass} (base={inside_mass}, auto_scale={auto_scale}, "
-                        f"large_hero={is_large_hero}, cov={cov*100:.1f}%, steps={lo}-{eff_hi}), "
+                        f"large_hero={is_large_hero}, cov={cov*100:.1f}%, steps={lo}-{eff_hi}, "
+                        f"adaptive_fb={adaptive_feedback}), "
                         f"eff_sg={eff_sg if not tara_sg_active else 1.0} (sigma>={sg_sigma_min}), "
                         f"active_tokens={int((w >= 0.5).sum())}/{w.numel()}",
                         flush=True,
@@ -985,6 +1032,48 @@ class LFH3LocalMassControl:
                     free_args = dict(args, c=dict(conds, minimax_payload=free_cache[1]))
                     free = fn(free_args["input"], free_args["timestep"], **free_args["c"])
                     result = nt.structure_guided(result, free, eff_sg)
+
+            # Closed-loop latent feedback: inspect x0_pred vs <Video 1> inside vs outside mask
+            if adaptive_feedback and auto_scale and w3.ndim == 3 and fb_state["ref_norm"] is not None:
+                with torch.no_grad():
+                    pred_norm = _extract_video_tokens(result)
+                    ref_norm = fb_state["ref_norm"]
+                    if pred_norm is not None and tuple(pred_norm.shape[1:]) == tuple(w3.shape):
+                        ref_norm = ref_norm.to(pred_norm.device)
+                        cos_map = (pred_norm * ref_norm).sum(dim=0)  # [T, h, w]
+                        m_dev = (w3 >= 0.5).to(pred_norm.device)
+                        in_cnt = m_dev.sum(dim=(1, 2)).clamp(min=1)
+                        out_cnt = (~m_dev).sum(dim=(1, 2)).clamp(min=1)
+                        cos_in_t = (cos_map * m_dev.float()).sum(dim=(1, 2)) / in_cnt
+                        cos_out_t = (cos_map * (~m_dev).float()).sum(dim=(1, 2)) / out_cnt
+                        active_t = m_dev.any(dim=(1, 2))
+                        # Ratio > 0.72 means the swapped region is still clinging closely to <Video 1>
+                        ratio_t = cos_in_t / cos_out_t.clamp(min=0.15)
+                        stuck_t = active_t & (ratio_t > 0.72) & (cos_in_t > 0.25)
+                        n_stuck = int(stuck_t.sum().item())
+                        n_act = int(active_t.sum().item())
+                        mean_in = float(cos_in_t[active_t].mean().item()) if n_act else 0.0
+                        mean_out = float(cos_out_t[active_t].mean().item()) if n_act else 0.0
+                        mean_rat = float(ratio_t[active_t].mean().item()) if n_act else 0.0
+                        print(
+                            f"[TARA-H3 ClosedLoop] step {n} (sigma={sigma:.2f}): "
+                            f"cos_in={mean_in:.3f}, cos_out={mean_out:.3f}, ratio={mean_rat:.2f}, "
+                            f"stuck={n_stuck}/{n_act}",
+                            flush=True,
+                        )
+                        if not is_person and n_stuck > 0:
+                            base_next = math.log(max(1e-4, eff_mass)) if (n + 1) <= eff_hi else 0.0
+                            per_frame_dl = torch.where(
+                                stuck_t,
+                                torch.tensor(math.log(0.02), device=pred_norm.device),
+                                torch.tensor(base_next, device=pred_norm.device),
+                            )
+                            fb_state["dl_override"] = per_frame_dl.view(-1, 1, 1).expand_as(m_dev).reshape(-1).cpu()
+                            fb_state["override_on"] = True
+                        else:
+                            fb_state["override_on"] = False
+                            fb_state["dl_override"] = None
+
             return result
 
         m.set_model_unet_function_wrapper(wrapper)

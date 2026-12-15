@@ -69,9 +69,11 @@ def test_mask_to_where_map_and_auto_timed_prompt():
 
 def test_universal_swap_nodes_have_descriptions_and_tooltips():
     from tara_h3.minimax_h3_universal_swap import NODE_CLASS_MAPPINGS
+    from tara_h3.h3_jepa_guider import NODE_CLASS_MAPPINGS as JEPA_MAPPINGS
 
-    assert len(NODE_CLASS_MAPPINGS) == 5
-    for name, cls in NODE_CLASS_MAPPINGS.items():
+    all_nodes = {**NODE_CLASS_MAPPINGS, **JEPA_MAPPINGS}
+    assert len(all_nodes) == 6
+    for name, cls in all_nodes.items():
         assert getattr(cls, "DESCRIPTION", "").strip(), f"{name} missing DESCRIPTION"
         spec = cls.INPUT_TYPES()
         for group in ("required", "optional"):
