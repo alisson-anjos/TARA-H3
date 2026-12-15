@@ -83,19 +83,20 @@ def detect_owlv2_latent_grid(
     model_id: str = DEFAULT_OWLV2_ID,
     threshold: float = 0.08,
     batch_size: int = 14,
-    device: str | torch.device = "cuda",
+    device: str | torch.device | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run batched OWLv2 on H3's representative latent frames.
+    """Run batched native ComfyUI OWLv2 on H3's representative latent frames (zero `transformers`).
 
     If a 4-frame latent span crosses a camera cut (large pixel jump between start and end
     frames), both endpoints are evaluated and unioned so cut-boundary objects are never missed.
     Returns ``(owl_map[T, h, w], frame_max_scores[T])`` on CPU float32.
     """
-    from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+    from . import h3_native_vision as nv
 
     T, h, w = target_thw
     N = len(pil_frames)
     W_img, H_img = pil_frames[0].size
+    side = float(max(W_img, H_img))
 
     eval_jobs: list[tuple[int, Image.Image]] = []
     for t in range(T):
@@ -109,34 +110,33 @@ def detect_owlv2_latent_grid(
                 continue
         eval_jobs.append((t, pil_frames[latent_to_pixel_frame(t, N)]))
 
-    dev = torch.device(device if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
-    proc = AutoProcessor.from_pretrained(model_id)
-    det = AutoModelForZeroShotObjectDetection.from_pretrained(model_id, dtype=dtype).to(dev).eval()
+    dev, dtype = nv.get_compute_device_and_dtype(device)
+    det, tok = nv.load_native_owlv2(model_id, device=dev, dtype=dtype)
 
     owl_map = torch.zeros((T, h, w), dtype=torch.float32)
     frame_scores = torch.zeros(T, dtype=torch.float32)
     queries = _expand_owl_queries(query)
+    eff_min_thr = min(0.08, float(threshold))
 
     try:
         with torch.no_grad():
+            ids, _ = tok.encode_batch(queries)
+            text_embeds = det.encode_text(ids.to(dev))
             for s in range(0, len(eval_jobs), batch_size):
                 chunk = eval_jobs[s : s + batch_size]
                 batch = [im for _, im in chunk]
-                inputs = proc(text=[queries] * len(batch), images=batch, return_tensors="pt")
-                inputs = {
-                    k: v.to(dev, dtype=dtype) if v.is_floating_point() else v.to(dev)
-                    for k, v in inputs.items()
-                }
-                outputs = det(**inputs)
-                outputs.logits = outputs.logits.float()
-                outputs.pred_boxes = outputs.pred_boxes.float()
-                results = proc.post_process_grounded_object_detection(
-                    outputs, threshold=min(0.08, float(threshold)), target_sizes=[(H_img, W_img)] * len(batch)
-                )
-                for (t, _), res in zip(chunk, results):
-                    for sc, box in zip(res["scores"].tolist(), res["boxes"].tolist()):
-                        x1, y1, x2, y2 = box
+                pv = nv.preprocess_owlv2_images(batch, det.image_size).to(dev, dtype=dtype)
+                logits, boxes = det.forward_images(pv, text_embeds)  # (B, P, Q), (B, P, 4) cxcywh
+                scores = torch.sigmoid(logits).max(dim=-1).values  # (B, P)
+                for b_idx, (t, _) in enumerate(chunk):
+                    keep = torch.nonzero(scores[b_idx] >= eff_min_thr, as_tuple=False).flatten()
+                    for idx in keep.tolist():
+                        sc = float(scores[b_idx, idx].item())
+                        cx, cy, bw, bh = boxes[b_idx, idx].tolist()
+                        x1 = (cx - 0.5 * bw) * side
+                        y1 = (cy - 0.5 * bh) * side
+                        x2 = (cx + 0.5 * bw) * side
+                        y2 = (cy + 0.5 * bh) * side
                         gx1 = max(0, min(w - 1, int(x1 / W_img * w)))
                         gx2 = max(gx1 + 1, min(w, int(np.ceil(x2 / W_img * w))))
                         gy1 = max(0, min(h - 1, int(y1 / H_img * h)))
@@ -149,8 +149,7 @@ def detect_owlv2_latent_grid(
         return owl_map, frame_scores
     finally:
         del det
-        if dev.type == "cuda":
-            torch.cuda.empty_cache()
+        nv.release_vram()
 
 
 def extract_vjepa2_features(
@@ -158,15 +157,16 @@ def extract_vjepa2_features(
     *,
     model_id: str = DEFAULT_VJEPA2_ID,
     layers: tuple[int, ...] = DEFAULT_LAYERS,
-    device: str | torch.device = "cuda",
+    device: str | torch.device | None = None,
     window: int = 64,
     stride: int = 32,
 ) -> torch.Tensor:
-    """Extract per-tubelet spatially-centered, L2-normalized V-JEPA 2 patch features.
+    """Extract per-tubelet spatially-centered, L2-normalized V-JEPA 2 patch features
+    using ComfyUI's native loader (zero `transformers`, loads only up to `max(layers)`).
 
     Returns a CPU float32 tensor of shape ``(T_tubelets, 16, 16, D)``.
     """
-    from transformers import AutoVideoProcessor, VJEPA2Model
+    from . import h3_native_vision as nv
 
     pil_frames = to_pil_frames(frames_rgb)
     resized = np.stack([np.asarray(im.resize((256, 256), Image.BICUBIC)) for im in pil_frames], axis=0)
@@ -179,17 +179,15 @@ def extract_vjepa2_features(
         else resized
     )
 
-    dev = torch.device(device if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
-    proc = AutoVideoProcessor.from_pretrained(model_id)
-    model = VJEPA2Model.from_pretrained(model_id, dtype=dtype).to(dev).eval()
+    dev, dtype = nv.get_compute_device_and_dtype(device)
+    model = nv.load_native_vjepa2(model_id, max_layer=max(layers), device=dev, dtype=dtype)
     try:
-        mean = torch.tensor(proc.image_mean, device=dev, dtype=dtype).view(1, 1, 3, 1, 1)
-        std = torch.tensor(proc.image_std, device=dev, dtype=dtype).view(1, 1, 3, 1, 1)
-        hidden = int(model.config.hidden_size)
-        tubelet = int(model.config.tubelet_size)
+        mean = torch.tensor(nv.VJEPA2_MEAN, device=dev, dtype=dtype).view(1, 1, 3, 1, 1)
+        std = torch.tensor(nv.VJEPA2_STD, device=dev, dtype=dtype).view(1, 1, 3, 1, 1)
+        hidden = model.hidden_size
+        tubelet = model.tubelet_size
         tubelets_per_win = window // tubelet
-        grid = int(model.config.crop_size) // int(model.config.patch_size)
+        grid = model.grid_size
         total_tubelets = len(work) // tubelet
 
         feat_sum = torch.zeros((total_tubelets, grid, grid, hidden), device=dev, dtype=torch.float32)
@@ -204,10 +202,10 @@ def extract_vjepa2_features(
                 clip = work[s : s + window]
                 x = torch.from_numpy(clip).to(dev, dtype=dtype).permute(0, 3, 1, 2).unsqueeze(0) / 255.0
                 x = (x - mean) / std
-                out = model(pixel_values_videos=x, output_hidden_states=True)
+                hs_raw = model.forward_hidden_states(x, layers)
                 hs = []
-                for li in layers:
-                    h = out.hidden_states[li][0].view(tubelets_per_win, grid, grid, hidden).float()
+                for raw in hs_raw:
+                    h = raw[0].view(tubelets_per_win, grid, grid, hidden).float()
                     h = F.normalize(h - h.mean(dim=(1, 2), keepdim=True), dim=-1)
                     hs.append(h)
                 fused = F.normalize(sum(hs) / len(hs), dim=-1)
@@ -219,8 +217,7 @@ def extract_vjepa2_features(
         return feats[: orig_len // tubelet].cpu()
     finally:
         del model
-        if dev.type == "cuda":
-            torch.cuda.empty_cache()
+        nv.release_vram()
 
 
 def align_to_h3_grid(

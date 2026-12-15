@@ -56,12 +56,29 @@ Instead of asking users to write multi-paragraph structured prompts or running a
 
 MiniMax-H3's video VAE packs every 17 pixel frames into 5 latent frames with exact temporal spans `(1, 4, 4, 4, 4)` and spatial stride `32×32`. Both tracking options output an H3-aligned binary map `TARA_WHERE` of shape `(T, H//32, W//32)`:
 
-### Option A — OWLv2 + V-JEPA 2 (`LFH3VJepa2WhereMap`, Fast Default)
-- **Models (auto-downloaded via HuggingFace `transformers` on first run):**
-  - **OWLv2** (`owl_model` dropdown):
+### Option A — Native ComfyUI OWLv2 + V-JEPA 2 (`LFH3VJepa2WhereMap`, Fast Default, Zero `transformers`)
+- **100% Native ComfyUI Implementation (`tara_h3/h3_native_vision.py`):** Uses ComfyUI's own `folder_paths`, `comfy.utils.load_torch_file`, `comfy.ops.disable_weight_init`, `comfy.ldm.modules.attention.optimized_attention`, and `comfy.model_management` — **zero `transformers` dependency** (works regardless of installed `transformers` version!) and loads only the first 14 encoder blocks of V-JEPA 2 (`cosine = 1.000000` bit-for-bit parity vs reference).
+- **Models (auto-downloaded on first run into `ComfyUI/models/`):**
+  - **OWLv2** (`owl_model` dropdown) → `ComfyUI/models/detection/owlv2/<model_name>/`:
     - `google/owlv2-large-patch14-ensemble` *(default — ~1.75 GB, strongest on people/back-views)*
     - `google/owlv2-base-patch16-ensemble` *(~600 MB, 2.5× faster for simple objects)*
-  - **V-JEPA 2 ViT-L:** `facebook/vjepa2-vitl-fpc64-256` *(~1.2 GB, intermediate layers `10, 12, 14` spatially centered per tubelet)*
+  - **V-JEPA 2 ViT-L** → `ComfyUI/models/vjepa2/vjepa2-vitl-fpc64-256/`:
+    - `facebook/vjepa2-vitl-fpc64-256` *(~1.2 GB, intermediate layers `10, 12, 14` spatially centered per tubelet)*
+- **Manual placement (offline / pre-install):**
+  ```text
+  ComfyUI/models/
+  ├── platos_keys/qwen3vl/
+  │   ├── h3_swap_roles_qwen3vl_pk.safetensors
+  │   └── tokenizer.json
+  ├── vjepa2/vjepa2-vitl-fpc64-256/
+  │   ├── config.json
+  │   └── model.safetensors
+  └── detection/owlv2/owlv2-large-patch14-ensemble/
+      ├── config.json
+      ├── model.safetensors
+      ├── vocab.json
+      └── merges.txt
+  ```
 - **Key mechanisms built into `h3_vjepa2_where.py`:**
   1. **Exact H3 VAE `(1, 4, 4, 4, 4)` mapping + cut-boundary union** (zero temporal drift across long clips).
   2. **Shot-aware hysteresis & intra-shot bridging:** within a continuous shot confirmed by OWLv2, keeps tracking even when a person turns their back, while keeping unrelated cutaway shots (e.g., countdown intertitles) strictly `0.0`.
@@ -106,8 +123,9 @@ Both workflows are included in `examples/`:
 
 ### Required Python Packages
 ```bash
-pip install transformers tokenizers safetensors huggingface_hub pillow numpy
+pip install tokenizers safetensors huggingface_hub pillow numpy
 ```
+*(No `transformers` required — V-JEPA 2, OWLv2, and the Qwen3-VL Plato's Key all run natively on PyTorch + ComfyUI ops!)*
 
 ### Quick Troubleshooting
 | Symptom | Fix |
