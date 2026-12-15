@@ -2,7 +2,18 @@
 
 Training-free, zero-manual-mask, single-line-prompt **universal video object & character swap** for **MiniMax-H3 Ref2VA** (`pika_h3_flex_ref2va`) + **TARA-H3** in ComfyUI.
 
-Provide a source video (`<Video 1>`), a reference image (`<Picture 1>`), and a **one-line instruction** (e.g. `"Transform phone into book."`, `"Replace the woman with the pink hair woman"`, `"Replace bottle with orange energy drink can."`). No hand-drawn masks, no LoRA retraining, and no long manual prompts required.
+Provide a source video (`<Video 1>`), a reference image (`<Picture 1>`), and a **one-line instruction** (e.g. `"Transform phone into book."`, `"Replace the woman with the pink hair woman"`, `"Replace green can with orange energy drink can."`). No hand-drawn masks, no LoRA retraining, and no long manual prompts required.
+
+---
+
+## Visual Showcases (Click Any Thumbnail to Play MP4)
+
+| Scenario | Side-by-Side Showcase (`<Video 1>` \| `<Picture 1>` \| `TARA-H3 Output`) |
+|---|---|
+| **Multi-Scene Product Commercial + Water Splashes**<br/>`"Replace green can with orange energy drink can."`<br/>*(Zero-SAM Silhouette + `mask_ref_bg = True` + JEPA Guider)* | [![Energy Can Swap](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/showcase/universal_swap/showcase_energy_can_sidebyside_thumb.jpg)](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/showcase/universal_swap/showcase_energy_can_sidebyside.mp4) |
+| **Close-Up Portrait + Facial Micro-Expressions**<br/>`"Replace the woman with the pink hair woman."`<br/>*(V-JEPA 2 Silhouette preserves beige wall + Auto SG 1.65 locks lip-bite & eyebrows)* | [![Close-Up Face Swap](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/showcase/universal_swap/showcase_face_closeup_sidebyside_thumb.jpg)](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/showcase/universal_swap/showcase_face_closeup_sidebyside.mp4) |
+| **Small Object + Empty Countdown Cutaway**<br/>`"Transform phone into book."`<br/>*(Hands/fingers & countdown cutaway preserved untouched)* | [![Phone to Book Swap](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/showcase/universal_swap/showcase_phone_book_sidebyside_thumb.jpg)](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/showcase/universal_swap/showcase_phone_book_sidebyside.mp4) |
+| **Selective Multi-Person Swap (1 of 2 Dancers)**<br/>`"Replace the woman in orange shirt with the pink hair woman."`<br/>*(Only front dancer swapped; second dancer behind stays 100% untouched)* | [![Two Dancers Selective Swap](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/showcase/universal_swap/showcase_two_dancers_sidebyside_thumb.jpg)](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/main/showcase/universal_swap/showcase_two_dancers_sidebyside.mp4) |
 
 ---
 
