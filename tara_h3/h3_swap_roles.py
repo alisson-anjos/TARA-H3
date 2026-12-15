@@ -4,7 +4,6 @@ import re
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 from torch.nn import functional as F
 
 FORMAT = "latentflow_h3_swap_roles_v1"
@@ -50,6 +49,8 @@ def dataset(path, limit):
 
 
 def initialize(checkpoint):
+    from safetensors import safe_open
+
     # Fixed signed feature folding keeps the exported vocabulary small.
     gen = torch.Generator().manual_seed(9201)
     with safe_open(str(checkpoint), framework="pt", device="cpu") as f:
