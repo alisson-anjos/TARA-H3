@@ -1696,9 +1696,9 @@
       ],
       "widgets_values": [
         1.0,
-        0.03,
-        1.0,
-        0.5,
+        true,
+        0.62,
+        0.02,
         "0-4",
         "taeh3.safetensors",
         16,

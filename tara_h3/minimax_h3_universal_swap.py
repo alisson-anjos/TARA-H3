@@ -1056,7 +1056,17 @@ class LFH3LocalMassControl:
                 if bool(mask_ref_bg) and fb_state["ref_key_masks"] is None:
                     fb_state["ref_key_masks"] = built_rkm
 
-            if fb_state["override_on"] and fb_state["dl_override"] is not None:
+            from .h3_jepa_guider import JEPA_CLOSED_LOOP_STATE
+
+            if JEPA_CLOSED_LOOP_STATE.get("active") and JEPA_CLOSED_LOOP_STATE.get("dl_per_token") is not None and not is_person:
+                jepa_dl = JEPA_CLOSED_LOOP_STATE["dl_per_token"]
+                base_dl = dl_early if n <= lo + 2 else dl_late
+                if torch.is_tensor(base_dl):
+                    cur_dl = torch.minimum(base_dl, jepa_dl)
+                else:
+                    cur_dl = torch.minimum(torch.tensor(float(base_dl)), jepa_dl)
+                is_on = True
+            elif fb_state["override_on"] and fb_state["dl_override"] is not None:
                 cur_dl = fb_state["dl_override"]
                 is_on = True
             else:

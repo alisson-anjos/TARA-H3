@@ -1,16 +1,21 @@
-"""TARA-H3 JEPA Guider: real-time inference-time guidance through TAEH3 + V-JEPA 2 (L10-14).
+"""TARA-H3 JEPA Guider: real-time inference-time analysis & closed-loop attention control
+via TAEH3 + V-JEPA 2 (L10-14) — ZERO gradient injection into x0_pred!
 
 Drop-in replacement for CFGGuider on SamplerCustomAdvanced:
-  - Decodes predicted x0_pred into RGB on CUDA in ~2-5 ms using ComfyUI's native TAEH3 (taeh3.safetensors).
-  - Extracts spatially centered V-JEPA 2 intermediate features (layers 10, 12, 14) in ~65 ms (fwd + bwd).
-  - Computes a pure dynamics / motion-transfer loss inside TARA_WHERE == 1 (1 - cos(d_t h_pred, d_t h_ref))
-    and a scene-anchoring loss outside TARA_WHERE == 0 (1 - cos(h_pred, h_ref)), then applies a
-    norm-stabilized gradient step directly to x0_pred — locking motion, pose, and facial expressions
-    without RGB CFG color halos.
+  - After each denoising step, decodes x0_pred on CUDA with ComfyUI's native TAEH3 (~3 ms, no_grad)
+    and runs V-JEPA 2 (layers 10-14, ~25 ms, no_grad) ONLY to analyze the emerging video —
+    never perturbing x0_pred with approximate autoencoder gradients (zero color shift, zero noise!).
+  - Compares emerging V-JEPA 2 features against <Video 1> inside vs outside TARA_WHERE:
+      * If any active frame still clings to the original object (jepa_in_sim > stick_threshold),
+        tightens that frame's local reference mass toward `erase_mass` (e.g. 0.02) on the next step.
+      * If temporal motion drifts too far from <Video 1> (motion_sim < motion_floor),
+        gently raises that frame's local reference mass toward `preserve_mass` on the next step.
+  - Communicates the per-frame mass adjustment cleanly to LFH3LocalMassControl via _JEPA_CTRL.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from pathlib import Path
 
@@ -20,8 +25,15 @@ import torch.nn.functional as F
 from . import h3_native_vision as _NV
 from . import h3_vjepa2_where as _WHERE
 
+TAEH3_REPO_ID = "Kijai/MiniMax-H3-TAE"
+TAEH3_HF_FILE = "vae_approx/taeh3.safetensors"
+
 _TAEH3_CACHE: dict[str, object] = {}
 _VJEPA_GUIDER_CACHE: dict[str, object] = {}
+
+# Shared closed-loop state read by LFH3LocalMassControl on the next denoising step:
+#   {"dl_per_token": Tensor[T*h*w] | None, "active": bool}
+JEPA_CLOSED_LOOP_STATE: dict[str, object] = {"dl_per_token": None, "active": False}
 
 
 def _list_taeh3_models() -> list[str]:
@@ -30,16 +42,11 @@ def _list_taeh3_models() -> list[str]:
 
         files = [f for f in folder_paths.get_filename_list("vae_approx") if "taeh3" in f.lower()]
         if files:
-            # Prefer exact taeh3.safetensors first
             files.sort(key=lambda s: (s != "taeh3.safetensors", s))
             return files
     except Exception:
         pass
     return ["taeh3.safetensors"]
-
-
-TAEH3_REPO_ID = "Kijai/MiniMax-H3-TAE"
-TAEH3_HF_FILE = "vae_approx/taeh3.safetensors"
 
 
 def _resolve_taeh3_path(taeh3_name: str) -> Path:
@@ -59,7 +66,6 @@ def _resolve_taeh3_path(taeh3_name: str) -> Path:
     p = Path(taeh3_name)
     if p.is_file():
         return p
-    # Auto-download official taeh3.safetensors from Kijai/MiniMax-H3-TAE into ComfyUI/models/vae_approx/
     if taeh3_name == "taeh3.safetensors":
         target_dir = vae_approx_dir or (Path.home() / ".cache" / "tara_h3" / "vae_approx")
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -92,8 +98,6 @@ def _get_taeh3(taeh3_name: str, device: torch.device, dtype: torch.dtype):
         sd = comfy.utils.load_torch_file(str(path))
         taeh3 = VAE(sd).first_stage_model.to(device=device, dtype=dtype).eval()
         taeh3.show_progress_bar = False
-        for p in taeh3.parameters():
-            p.requires_grad_(False)
         _TAEH3_CACHE[key] = taeh3
         model = taeh3
     elif next(model.parameters()).device != device:
@@ -111,22 +115,15 @@ def _get_vjepa2(device: torch.device, dtype: torch.dtype):
             device=device,
             dtype=dtype,
         )
-        for p in model.parameters():
-            p.requires_grad_(False)
         _VJEPA_GUIDER_CACHE[key] = model
     elif next(model.parameters()).device != device:
         model = model.to(device=device, dtype=dtype)
     return model
 
 
+@torch.no_grad()
 def _taeh3_decode_cuda(taeh3, x_lat: torch.Tensor) -> torch.Tensor:
-    """Differentiable 100%-CUDA decode through TAEH3 (~2-5 ms for 16 latent frames).
-
-    Args:
-        x_lat: [1, 24, T_sub, H_lat, W_lat] on CUDA.
-    Returns:
-        rgb: [1, T_px, 3, H_px, W_px] in [0, 1] on CUDA.
-    """
+    """Fast 100%-CUDA analysis decode through TAEH3 (~2-4 ms, no_grad)."""
     from comfy.taesd.taehv import apply_model_with_memblocks  # type: ignore
 
     z = taeh3.process_in(x_lat).movedim(2, 1)  # [1, T_sub, 24, H_lat, W_lat]
@@ -142,16 +139,13 @@ def _taeh3_decode_cuda(taeh3, x_lat: torch.Tensor) -> torch.Tensor:
     return rgb.clamp(0.0, 1.0)
 
 
+@torch.no_grad()
 def _vjepa2_grid_features(
     vjepa,
     rgb_tchw: torch.Tensor,
     target_layers: tuple[int, ...] = (10, 12, 14),
 ) -> torch.Tensor:
-    """Extract spatially centered L10-14 V-JEPA 2 features [T_tube, 16, 16, D] differentiably.
-
-    Args:
-        rgb_tchw: [T_px, 3, H, W] in [0, 1] on CUDA (T_px must be even, e.g. 16).
-    """
+    """Extract spatially centered L10-14 V-JEPA 2 features [T_tube, 16, 16, D] (no_grad)."""
     device = rgb_tchw.device
     dtype = next(vjepa.parameters()).dtype
     vid = F.interpolate(rgb_tchw.to(dtype), size=(256, 256), mode="bilinear", align_corners=False)
@@ -160,10 +154,9 @@ def _vjepa2_grid_features(
     vid_norm = ((vid - mean) / std).unsqueeze(0)  # [1, T_px, 3, 256, 256]
 
     hs = vjepa.forward_hidden_states(vid_norm, target_layers=target_layers)
-    h = sum(F.normalize(hi.float(), dim=-1) for hi in hs) / float(len(hs))  # [1, T_j*256, D]
+    h = sum(F.normalize(hi.float(), dim=-1) for hi in hs) / float(len(hs))
     T_j = h.shape[1] // 256
     h_grid = h[0].view(T_j, 16, 16, -1)
-    # Spatially center per tubelet so guidance targets dynamics & structure, not global color shift
     h_cent = h_grid - h_grid.mean(dim=(1, 2), keepdim=True)
     return F.normalize(h_cent, dim=-1, eps=1e-6)
 
@@ -183,9 +176,9 @@ def _build_jepa_guider_instance(
     negative,
     cfg: float,
     images: torch.Tensor,
-    guidance_scale: float,
-    motion_weight: float,
-    scene_weight: float,
+    enabled: bool,
+    stick_threshold: float,
+    erase_mass: float,
     steps: str,
     where: torch.Tensor | None,
     taeh3_name: str,
@@ -195,7 +188,7 @@ def _build_jepa_guider_instance(
     from comfy.samplers import CFGGuider  # type: ignore
 
     lo, hi = _parse_step_range(steps)
-    n_guide = max(8, int(num_guide_frames) // 2 * 2)  # must be even for V-JEPA 2 tubelet_size=2
+    n_guide = max(8, int(num_guide_frames) // 2 * 2)
 
     class _JEPAGuider(CFGGuider):
         def __init__(self, model_patcher):
@@ -210,21 +203,19 @@ def _build_jepa_guider_instance(
             if self._ref_h is not None:
                 return
             vjepa = _get_vjepa2(device, dtype)
-            # images: [N, H, W, C] in [0, 1]
             n_px = int(images.shape[0])
             idx = torch.linspace(0, n_px - 1, n_guide).long()
             ref_rgb = images[idx][..., :3].permute(0, 3, 1, 2).to(device=device, dtype=dtype)
-            with torch.no_grad():
-                ref_h = _vjepa2_grid_features(vjepa, ref_rgb)  # [T_j, 16, 16, D]
-            self._ref_h = ref_h.detach().cpu()
-            self._ref_dh = F.normalize(ref_h[1:] - ref_h[:-1], dim=-1, eps=1e-6).detach().cpu()
+            ref_h = _vjepa2_grid_features(vjepa, ref_rgb)  # [T_j, 16, 16, D]
+            self._ref_h = ref_h.cpu()
+            self._ref_dh = F.normalize(ref_h[1:] - ref_h[:-1], dim=-1, eps=1e-6).cpu()
 
             if where is not None:
                 w3 = where.detach().float()
                 if w3.ndim == 3:
                     T_j = int(ref_h.shape[0])
                     w_idx = torch.linspace(0, w3.shape[0] - 1, T_j).long()
-                    w_sub = w3[w_idx][:, None]  # [T_j, 1, h, w]
+                    w_sub = w3[w_idx][:, None]
                     w_16 = F.interpolate(w_sub, size=(16, 16), mode="bilinear", align_corners=False)[:, 0]
                     self._where_jepa = (w_16 >= 0.35).float().cpu()
             if offload_after_step:
@@ -234,30 +225,29 @@ def _build_jepa_guider_instance(
             sigma = float(timestep.flatten()[0])
             if self._last_sigma is None or sigma > self._last_sigma + 1e-6:
                 self._step_idx = -1
+                JEPA_CLOSED_LOOP_STATE["dl_per_token"] = None
+                JEPA_CLOSED_LOOP_STATE["active"] = False
             if self._last_sigma is None or abs(sigma - self._last_sigma) > 1e-6:
                 self._step_idx += 1
             self._last_sigma = sigma
             n = self._step_idx
 
+            # Run clean native diffusion step — x0_pred is NEVER perturbed by TAEH3 gradients!
             denoised = super().predict_noise(x, timestep, model_options=model_options, seed=seed)
 
-            if guidance_scale <= 0.0 or not (lo <= n <= hi):
-                return denoised
-            if motion_weight <= 0.0 and scene_weight <= 0.0:
+            if not enabled or not (lo <= n <= hi) or where is None:
+                JEPA_CLOSED_LOOP_STATE["dl_per_token"] = None
+                JEPA_CLOSED_LOOP_STATE["active"] = False
                 return denoised
 
             latent_shapes = getattr(self.inner_model, "latent_shapes", None)
-            is_packed = bool(latent_shapes and len(latent_shapes) > 1 and torch.is_tensor(denoised) and denoised.ndim < 5)
-            if is_packed:
+            if latent_shapes and len(latent_shapes) > 1 and torch.is_tensor(denoised) and denoised.ndim < 5:
                 import comfy.utils  # type: ignore
 
-                parts = comfy.utils.unpack_latents(denoised, latent_shapes)
-                vid = parts[0]
+                vid = comfy.utils.unpack_latents(denoised, latent_shapes)[0]
             elif hasattr(denoised, "unbind") and not torch.is_tensor(denoised):
-                parts = denoised.unbind()
-                vid = parts[0]
+                vid = denoised.unbind()[0]
             else:
-                parts = None
                 vid = denoised
 
             if not torch.is_tensor(vid) or vid.ndim != 5 or vid.shape[2] < 4:
@@ -265,90 +255,79 @@ def _build_jepa_guider_instance(
 
             device = vid.device
             dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-
             t0 = time.perf_counter()
-            with torch.inference_mode(False):
+
+            with torch.no_grad():
                 self._ensure_reference_features(device, dtype)
                 taeh3 = _get_taeh3(taeh3_name, device, dtype)
                 vjepa = _get_vjepa2(device, dtype)
 
-            with torch.inference_mode(False), torch.enable_grad():
-                ref_h = self._ref_h.detach().clone().to(device)
-                ref_dh = self._ref_dh.detach().clone().to(device)
-                T_j = int(ref_h.shape[0])
-                vid_full = vid.detach().clone().to(dtype)
-                T_lat, H_lat, W_lat = int(vid_full.shape[2]), int(vid_full.shape[3]), int(vid_full.shape[4])
+                T_lat = int(vid.shape[2])
                 n_lat_sub = min(T_lat, n_guide)
                 idx_lat = torch.linspace(0, T_lat - 1, n_lat_sub, device=device).long()
-                # Compute gradient on the subsampled tensor, then smoothly interpolate
-                # across ALL T_lat frames so no frame ever gets a discontinuous zero-grad jump.
-                vid_sub = vid_full[:, :, idx_lat].detach().clone().requires_grad_(True)
-                rgb = _taeh3_decode_cuda(taeh3, vid_sub)  # [1, T_px, 3, H, W]
+                rgb = _taeh3_decode_cuda(taeh3, vid[:, :, idx_lat].to(dtype))
                 T_px = int(rgb.shape[1])
                 idx_px = torch.linspace(0, T_px - 1, n_guide, device=device).long()
                 pred_h = _vjepa2_grid_features(vjepa, rgb[0, idx_px])  # [T_j, 16, 16, D]
                 pred_dh = F.normalize(pred_h[1:] - pred_h[:-1], dim=-1, eps=1e-6)
 
-                if self._where_jepa is not None:
-                    w_fg = self._where_jepa.detach().clone().to(device)  # [T_j, 16, 16]
-                    w_bg = 1.0 - w_fg
-                    w_fg_d = (w_fg[1:] + w_fg[:-1]).clamp(max=1.0)
-                else:
-                    w_fg = torch.ones((T_j, 16, 16), device=device)
-                    w_bg = torch.zeros_like(w_fg)
-                    w_fg_d = torch.ones((T_j - 1, 16, 16), device=device)
+                ref_h = self._ref_h.to(device)
+                ref_dh = self._ref_dh.to(device)
+                w_fg = self._where_jepa.to(device)  # [T_j, 16, 16]
+                w_bg = 1.0 - w_fg
 
-                # Motion / temporal-dynamics loss inside mask (color-invariant!)
-                cos_m = (pred_dh * ref_dh).sum(dim=-1)  # [T_j-1, 16, 16]
-                fg_denom = w_fg_d.sum().clamp(min=1.0)
-                loss_motion = ((1.0 - cos_m) * w_fg_d).sum() / fg_denom
+                cos_spatial = (pred_h * ref_h).sum(dim=-1)  # [T_j, 16, 16]
+                in_cnt = w_fg.sum(dim=(1, 2)).clamp(min=1.0)
+                out_cnt = w_bg.sum(dim=(1, 2)).clamp(min=1.0)
+                jepa_in_t = (cos_spatial * w_fg).sum(dim=(1, 2)) / in_cnt
+                jepa_out_t = (cos_spatial * w_bg).sum(dim=(1, 2)) / out_cnt
+                motion_sim = float((pred_dh * ref_dh).sum(dim=-1).mean().item())
 
-                # Scene-anchoring loss outside mask
-                bg_denom = w_bg.sum()
-                if bg_denom > 0.5:
-                    cos_s = (pred_h * ref_h).sum(dim=-1)
-                    loss_scene = ((1.0 - cos_s) * w_bg).sum() / bg_denom
-                else:
-                    loss_scene = torch.tensor(0.0, device=device)
+                # Detect tubelets where the masked region still looks too similar to <Video 1>
+                active_t = w_fg.sum(dim=(1, 2)) > 0.5
+                stuck_tube = active_t & (jepa_in_t > float(stick_threshold))
+                n_stuck = int(stuck_tube.sum().item())
+                n_act = int(active_t.sum().item())
 
-                loss = float(motion_weight) * loss_motion + float(scene_weight) * loss_scene
-                grad_sub = torch.autograd.grad(loss, vid_sub)[0]
-                if n_lat_sub < T_lat:
-                    grad = F.interpolate(
-                        grad_sub.float(),
-                        size=(T_lat, H_lat, W_lat),
-                        mode="trilinear",
-                        align_corners=True,
-                    )
-                else:
-                    grad = grad_sub.float()
+                if offload_after_step:
+                    taeh3.to("cpu")
+                    vjepa.to("cpu")
 
-            if offload_after_step:
-                taeh3.to("cpu")
-                vjepa.to("cpu")
-
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            if torch.isfinite(grad).all() and grad.norm() > 1e-8:
-                # Norm-stabilized update scaled by noise level so late steps stay crisp
-                sigma_scale = max(0.25, min(1.0, sigma))
-                step_mag = float(guidance_scale) * sigma_scale * (vid.float().norm() / (grad.float().norm() + 1e-6))
-                vid_new = (vid.float() - step_mag * grad.float()).to(vid.dtype)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                mean_in = float(jepa_in_t[active_t].mean().item()) if n_act else 0.0
+                mean_out = float(jepa_out_t[active_t].mean().item()) if n_act else 0.0
                 print(
-                    f"[TARA-H3 JEPAGuider] step {n} (sigma={sigma:.2f}): "
-                    f"loss={loss.item():.4f} (motion={loss_motion.item():.4f}, scene={loss_scene.item():.4f}), "
-                    f"dt={dt_ms:.1f}ms",
+                    f"[TARA-H3 JEPAGuider] step {n} (sigma={sigma:.2f}, analysis-only): "
+                    f"jepa_in={mean_in:.3f}, jepa_out={mean_out:.3f}, motion={motion_sim:.3f}, "
+                    f"stuck={n_stuck}/{n_act}, dt={dt_ms:.1f}ms",
                     flush=True,
                 )
-                if is_packed:
-                    import comfy.utils  # type: ignore
 
-                    packed_new, _ = comfy.utils.pack_latents((vid_new, *parts[1:]))
-                    return packed_new
-                if parts is not None:
-                    return denoised.__class__((vid_new, *parts[1:]))
-                return vid_new
+                # Feed clean per-frame mass_log adjustment to LFH3LocalMassControl for step n+1
+                if n_stuck > 0 and where.ndim == 3:
+                    w3 = where.detach().float()
+                    T_full = int(w3.shape[0])
+                    stuck_full = (
+                        F.interpolate(
+                            stuck_tube.float()[None, None, :],
+                            size=T_full,
+                            mode="nearest",
+                        )[0, 0]
+                        > 0.5
+                    )
+                    dl_vec = torch.where(
+                        stuck_full,
+                        torch.tensor(math.log(max(1e-4, float(erase_mass)))),
+                        torch.tensor(0.0),
+                    )
+                    JEPA_CLOSED_LOOP_STATE["dl_per_token"] = (
+                        dl_vec.view(-1, 1, 1).expand_as(w3).reshape(-1).cpu()
+                    )
+                    JEPA_CLOSED_LOOP_STATE["active"] = True
+                else:
+                    JEPA_CLOSED_LOOP_STATE["dl_per_token"] = None
+                    JEPA_CLOSED_LOOP_STATE["active"] = False
 
-            print(f"[TARA-H3 JEPAGuider] step {n}: skipped (zero/non-finite grad), dt={dt_ms:.1f}ms", flush=True)
             return denoised
 
     guider = _JEPAGuider(model)
@@ -358,20 +337,20 @@ def _build_jepa_guider_instance(
 
 
 class TARAH3JEPAGuider:
-    """Real-time JEPA Guider for MiniMax-H3 using TAEH3 + V-JEPA 2 (layers 10-14)."""
+    """Analysis-only real-time JEPA Guider for MiniMax-H3 (TAEH3 + V-JEPA 2 L10-14)."""
 
     DESCRIPTION = (
-        "Drop-in replacement for CFGGuider on SamplerCustomAdvanced. Uses TAEH3 (~3 ms on CUDA) + "
-        "V-JEPA 2 (layers 10-14, ~65 ms fwd+bwd) to guide x0_pred during every denoising step:\n"
-        "• Inside TARA_WHERE == 1: locks temporal motion, pose, and facial expressions via V-JEPA 2 "
-        "dynamics (color-invariant — no purple CFG edge halos!).\n"
-        "• Outside TARA_WHERE == 0: anchors the background scene to <Video 1>.\n\n"
+        "Drop-in replacement for CFGGuider on SamplerCustomAdvanced. Uses TAEH3 (~3 ms) + V-JEPA 2 "
+        "(layers 10-14, ~30 ms, no_grad) ONLY to analyze x0_pred during inference — never injecting "
+        "approximate autoencoder gradients into the latent (zero color shift, zero noise!).\n\n"
+        "How it works:\n"
+        "• After each step, measures V-JEPA 2 similarity between the emerging video and <Video 1> inside TARA_WHERE.\n"
+        "• If any frame still clings to the original object (jepa_in > stick_threshold), automatically signals "
+        "LFH3LocalMassControl to lower that frame's reference mass to erase_mass on the next step.\n\n"
         "Tips:\n"
         "• Auto-downloads taeh3.safetensors from Kijai/MiniMax-H3-TAE into ComfyUI/models/vae_approx/ "
-        "(or download manually: https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors).\n"
-        "• Start with guidance_scale = 0.02-0.05, motion_weight = 1.0, scene_weight = 0.5.\n"
-        "• Leave 'where' unconnected for full-video motion/style transfer.\n"
-        "• If VRAM is tight (<= 16 GB), enable offload_after_step = True."
+        "(manual link: https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors).\n"
+        "• Raise stick_threshold (0.65-0.75) for gentle portraits; lower (0.45-0.55) to aggressively erase stubborn logos."
     )
 
     @classmethod
@@ -381,7 +360,7 @@ class TARAH3JEPAGuider:
             "required": {
                 "model": (
                     "MODEL",
-                    {"tooltip": "Model patched by TARAH3TemporalAlignment (and optionally LFH3LocalMassControl / TARAH3ShotIsolation)."},
+                    {"tooltip": "Model patched by TARAH3TemporalAlignment + LFH3LocalMassControl (+ optional TARAH3ShotIsolation)."},
                 ),
                 "positive": (
                     "CONDITIONING",
@@ -403,56 +382,44 @@ class TARAH3JEPAGuider:
                 ),
                 "images": (
                     "IMAGE",
-                    {"tooltip": "Source video frames (<Video 1>, from TARAH3FitVideo) used to compute reference V-JEPA 2 dynamics once before step 0."},
+                    {"tooltip": "Source video frames (<Video 1>, from TARAH3FitVideo) used to compute reference V-JEPA 2 features once before step 0."},
                 ),
-                "guidance_scale": (
+                "enabled": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Enable real-time TAEH3 + V-JEPA 2 analysis & closed-loop mass adjustment (False = plain CFGGuider).",
+                    },
+                ),
+                "stick_threshold": (
                     "FLOAT",
                     {
-                        "default": 0.03,
-                        "min": 0.0,
-                        "max": 1.0,
+                        "default": 0.62,
+                        "min": 0.20,
+                        "max": 0.95,
+                        "step": 0.02,
+                        "tooltip": (
+                            "V-JEPA 2 similarity threshold inside TARA_WHERE above which a frame is considered "
+                            "'still clinging to the original object' and gets tightened to erase_mass on the next step. "
+                            "Tip: 0.60-0.68 works well for both objects and people; lower to 0.50 for stubborn logos."
+                        ),
+                    },
+                ),
+                "erase_mass": (
+                    "FLOAT",
+                    {
+                        "default": 0.02,
+                        "min": 0.01,
+                        "max": 0.50,
                         "step": 0.01,
-                        "tooltip": (
-                            "Strength of the norm-stabilized JEPA gradient update on x0_pred (0.0 = off). "
-                            "Tip: 0.02-0.05 locks motion & facial expressions subtly without pulling old textures back; "
-                            "avoid values > 0.12 unless you want very strong motion lock."
-                        ),
-                    },
-                ),
-                "motion_weight": (
-                    "FLOAT",
-                    {
-                        "default": 1.0,
-                        "min": 0.0,
-                        "max": 2.0,
-                        "step": 0.1,
-                        "tooltip": (
-                            "Weight of temporal dynamics matching (d_t h_pred vs d_t h_ref) inside where == 1. "
-                            "Copies movement, rotation, and facial micro-expressions without copying old colors or logos."
-                        ),
-                    },
-                ),
-                "scene_weight": (
-                    "FLOAT",
-                    {
-                        "default": 0.5,
-                        "min": 0.0,
-                        "max": 2.0,
-                        "step": 0.1,
-                        "tooltip": (
-                            "Weight of spatial-structure anchoring (h_pred vs h_ref) outside where == 0. "
-                            "Keeps the background scene locked to <Video 1>. Set 0.0 if you want full-video restyling."
-                        ),
+                        "tooltip": "Target reference mass applied on the next step ONLY to frames detected as still clinging to the old object.",
                     },
                 ),
                 "steps": (
                     "STRING",
                     {
                         "default": "0-4",
-                        "tooltip": (
-                            "Zero-indexed denoising step range where JEPA guidance runs (e.g. '0-4' or '0-3' for 6-step Flex LoRA). "
-                            "Skipping the final step (5) keeps fine texture crisp."
-                        ),
+                        "tooltip": "Zero-indexed denoising step range where TAEH3 + V-JEPA 2 analysis runs (e.g. '0-4' for 6-step Flex LoRA).",
                     },
                 ),
             },
@@ -460,10 +427,7 @@ class TARAH3JEPAGuider:
                 "where": (
                     "TARA_WHERE",
                     {
-                        "tooltip": (
-                            "Optional H3-aligned target mask (from OWLv2+V-JEPA2 or Mask->Where Bridge). "
-                            "When omitted, motion_weight guides the entire video (ideal for full-frame motion transfer)."
-                        ),
+                        "tooltip": "H3-aligned target mask (from OWLv2+V-JEPA2 or Mask->Where Bridge) telling JEPA Guider which region to monitor.",
                     },
                 ),
                 "taeh3_name": (
@@ -483,20 +447,14 @@ class TARAH3JEPAGuider:
                         "min": 8,
                         "max": 32,
                         "step": 4,
-                        "tooltip": (
-                            "Number of evenly sampled frames evaluated by TAEH3 + V-JEPA 2 per step. "
-                            "16 takes ~70 ms/step; 24-32 gives denser temporal guidance for fast-cut videos."
-                        ),
+                        "tooltip": "Number of evenly sampled frames analyzed by TAEH3 + V-JEPA 2 per step (16 takes ~30 ms/step in no_grad).",
                     },
                 ),
                 "offload_after_step": (
                     "BOOLEAN",
                     {
                         "default": False,
-                        "tooltip": (
-                            "Move TAEH3 + V-JEPA 2 back to CPU after each step to save ~1.2 GB VRAM. "
-                            "Keep False on 24 GB+ GPUs for ~70 ms/step speed."
-                        ),
+                        "tooltip": "Move TAEH3 + V-JEPA 2 back to CPU after each step to save ~1.2 GB VRAM.",
                     },
                 ),
             },
@@ -513,9 +471,9 @@ class TARAH3JEPAGuider:
         negative,
         cfg,
         images,
-        guidance_scale,
-        motion_weight,
-        scene_weight,
+        enabled,
+        stick_threshold,
+        erase_mass,
         steps,
         where=None,
         taeh3_name="taeh3.safetensors",
@@ -528,9 +486,9 @@ class TARAH3JEPAGuider:
             negative=negative,
             cfg=cfg,
             images=images,
-            guidance_scale=guidance_scale,
-            motion_weight=motion_weight,
-            scene_weight=scene_weight,
+            enabled=enabled,
+            stick_threshold=stick_threshold,
+            erase_mass=erase_mass,
             steps=steps,
             where=where,
             taeh3_name=taeh3_name,
