@@ -39,28 +39,30 @@ def _default_platos_key_dir() -> Path:
     try:
         import folder_paths  # type: ignore
 
-        base = Path(folder_paths.models_dir) / "platos_keys" / "qwen3vl"
+        base = Path(folder_paths.models_dir) / "clip_projections"
     except Exception:
-        base = Path.home() / ".cache" / "tara_h3" / "platos_keys" / "qwen3vl"
+        base = Path.home() / ".cache" / "tara_h3" / "clip_projections"
     base.mkdir(parents=True, exist_ok=True)
     return base
 
 
 def _ensure_platos_key_files(repo_id: str = PLATOS_KEY_REPO_ID) -> tuple[Path, Path]:
-    """Return local (safetensors_path, tokenizer_path), downloading from HuggingFace if missing."""
+    """Return local (safetensors_path, tokenizer_path) in ComfyUI/models/clip_projections/,
+    downloading from HuggingFace if missing.
+    """
     local_dir = _default_platos_key_dir()
     pk_path = local_dir / "h3_swap_roles_qwen3vl_pk.safetensors"
-    tok_path = local_dir / "tokenizer.json"
+    tok_path = local_dir / "h3_swap_roles_qwen3vl_tokenizer.json"
 
     if not pk_path.is_file() or not tok_path.is_file():
         from huggingface_hub import hf_hub_download
 
         if not pk_path.is_file():
-            print(f"[TARA-H3] Downloading Qwen3-VL Swap Roles Plato's Key from {repo_id}...", flush=True)
+            print(f"[TARA-H3] Downloading Qwen3-VL Swap Roles Plato's Key -> {pk_path}", flush=True)
             dl_pk = Path(hf_hub_download(repo_id=repo_id, filename=PLATOS_KEY_FILE))
             pk_path.write_bytes(dl_pk.read_bytes())
         if not tok_path.is_file():
-            print(f"[TARA-H3] Downloading Qwen3-VL tokenizer.json from {repo_id}...", flush=True)
+            print(f"[TARA-H3] Downloading Qwen3-VL tokenizer -> {tok_path}", flush=True)
             dl_tok = Path(hf_hub_download(repo_id=repo_id, filename=PLATOS_KEY_TOKENIZER_FILE))
             tok_path.write_bytes(dl_tok.read_bytes())
     return pk_path, tok_path

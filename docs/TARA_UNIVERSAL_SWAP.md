@@ -49,13 +49,13 @@ Most Plato's Keys translate *between* two different models (e.g., Gemma 4 → Qw
   - `original`: passes the instruction through untouched.
 
 ### Automatic Download (Default) & Manual Placement
-- **Automatic:** On first execution, `LFH3SwapRoles` automatically downloads both files from [`Alissonerdx/TE-PK-Minimax-H3`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl) into:
+- **Automatic:** On first execution, `LFH3SwapRoles` automatically downloads both files from [`Alissonerdx/TE-PK-Minimax-H3`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl) into ComfyUI's standard Plato's Key directory (`ComfyUI/models/clip_projections/`, matching [`ComfyUI-H3-Text-Encoders`](https://github.com/alisson-anjos/ComfyUI-H3-Text-Encoders)):
   ```text
-  ComfyUI/models/platos_keys/qwen3vl/
+  ComfyUI/models/clip_projections/
   ├── h3_swap_roles_qwen3vl_pk.safetensors
-  └── tokenizer.json
+  └── h3_swap_roles_qwen3vl_tokenizer.json
   ```
-- **Manual (offline / pre-install):** Download both files from the links above and place them in `ComfyUI/models/platos_keys/qwen3vl/`. Once present locally, the node never makes a network request.
+- **Manual (offline / pre-install):** Download both files from the links above and place them in `ComfyUI/models/clip_projections/` (renaming `tokenizer.json` to `h3_swap_roles_qwen3vl_tokenizer.json`). Once present locally, the node never makes a network request.
 
 ---
 
@@ -74,9 +74,9 @@ MiniMax-H3's video VAE packs every 17 pixel frames into 5 latent frames with exa
 - **Manual placement (offline / pre-install):**
   ```text
   ComfyUI/models/
-  ├── platos_keys/qwen3vl/
+  ├── clip_projections/
   │   ├── h3_swap_roles_qwen3vl_pk.safetensors
-  │   └── tokenizer.json
+  │   └── h3_swap_roles_qwen3vl_tokenizer.json
   ├── vjepa2/vjepa2-vitl-fpc64-256/
   │   ├── config.json
   │   └── model.safetensors
