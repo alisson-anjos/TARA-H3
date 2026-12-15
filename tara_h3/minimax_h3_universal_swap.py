@@ -710,15 +710,44 @@ def _install_local_mass():
         )
         plan.mass_log = local_ml
         plan.preserve_mass = True
+        k_keep = float(c.get("kv_key", 1.0))
+        v_keep = float(c.get("kv_val", 1.0))
+        k0, v0 = k, v
+        kv_softened = False
+        if (k_keep < 0.999 or v_keep < 0.999) and bool((w >= 0.5).any().item()):
+            sa, sb = plan.source_start, plan.source_stop
+            if sb - sa == w.numel():
+                k = k.clone()
+                v = v.clone()
+                ks = k0[:, :, sa:sb].float()
+                vs = v0[:, :, sa:sb].float()
+                m_w = (w >= 0.5).float().view(1, 1, -1, 1)
+                denom = m_w.sum(dim=2, keepdim=True).clamp(min=1.0)
+                if k_keep < 0.999:
+                    k_mean = (ks * m_w).sum(dim=2, keepdim=True) / denom
+                    k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).to(k.dtype)
+                if v_keep < 0.999:
+                    v_mean = (vs * m_w).sum(dim=2, keepdim=True) / denom
+                    v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).to(v.dtype)
+                kv_softened = True
+        biases = list(kw.get("reference_biases") or [])
         if c.get("pic_boost", 0.0) > 0.0 and c.get("img_spans"):
             gain = torch.where(
                 w >= 0.5,
                 torch.tensor(c["pic_boost"], device=k.device, dtype=torch.float32),
                 torch.tensor(0.0, device=k.device, dtype=torch.float32),
             )
-            biases = list(kw.get("reference_biases") or [])
             for ia, ib in c["img_spans"]:
                 biases.append((ia, ib, gain))
+        if c.get("text_boost", 0.0) > 0.0 and c.get("text_span") is not None:
+            ta_txt, tb_txt = c["text_span"]
+            t_gain = torch.where(
+                w >= 0.5,
+                torch.tensor(c["text_boost"], device=k.device, dtype=torch.float32),
+                torch.tensor(0.0, device=k.device, dtype=torch.float32),
+            )
+            biases.append((ta_txt, tb_txt, t_gain))
+        if biases:
             kw = {**kw, "reference_biases": biases}
         if c.get("ref_key_masks"):
             existing = list(kw.get("ref_key_masks") or [])
@@ -726,7 +755,13 @@ def _install_local_mass():
             kw = {**kw, "ref_key_masks": existing}
         c["calls"] += 1
         try:
-            return previous(q, k, v, plan, flash=flash, **kw)
+            out = previous(q, k, v, plan, flash=flash, **kw)
+            if kv_softened:
+                ta, tb = plan.target_start, plan.target_stop
+                for r_lo, r_hi in ((0, ta), (tb, q.shape[2])):
+                    if r_hi > r_lo:
+                        out[:, :, r_lo:r_hi] = flash(q[:, :, r_lo:r_hi].contiguous(), k0, v0)[0]
+            return out
         finally:
             plan.mass_log = old_ml
             plan.preserve_mass = old_preserve
@@ -959,13 +994,28 @@ class LFH3LocalMassControl:
 
         w = where.flatten().float()
         n_vid_tokens = int(w.numel())
+        frame_tokens = int(w3.shape[1] * w3.shape[2]) if w3.ndim == 3 else 252
         token_scale = 1.0
+        auto_kv_key = 1.0
+        auto_kv_val = 1.0
+        auto_text_boost = 0.0
         if auto_scale and n_vid_tokens > 10584:
-            # Softmax mass on <Video 1> grows linearly with video token count while <Picture 1>
-            # stays constant; normalize eff_mass so 10-15s and 0.50+ MP clips keep the same
-            # <Video 1> vs <Picture 1> attention ratio as the calibrated 0.25 MP / 6s baseline.
+            # Softmax mass on <Video 1> grows with video token count while <Picture 1>
+            # stays constant; normalize eff_mass so 10-15s and 0.50+ MP clips keep the
+            # same <Video 1> vs <Picture 1> attention ratio as the 0.25 MP / 6s baseline.
             token_scale = 10584.0 / float(n_vid_tokens)
             eff_mass = max(0.02, round(eff_mass * token_scale, 4))
+        if auto_scale and frame_tokens > 280:
+            # High-resolution spatial tokens (>0.25 MP, e.g. 0.50 MP = 493 tokens/frame) create
+            # sharper Q*K_video spikes inside <Video 1>. Soften K/V strictly for target queries
+            # inside where==1 on early steps (0-2) while keeping ref/text self-attention clean.
+            res_ratio = float(frame_tokens) / 252.0
+            auto_kv_key = max(0.45, round(1.0 - 0.75 * math.log(res_ratio), 3))
+            auto_kv_val = max(0.20, round(1.0 - 1.15 * math.log(res_ratio), 3))
+            eff_mass = min(eff_mass, 0.15)
+            eff_hi = max(eff_hi, lo + 2)
+            if eff_sg > 1.001 and structure_guidance <= 1.001:
+                eff_sg = 1.0
         delta_log_scalar = math.log(max(1e-4, eff_mass))
         if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
             is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
@@ -1150,12 +1200,20 @@ class LFH3LocalMassControl:
 
             is_on = mass_active or bool(fb_state["ref_key_masks"])
 
+            text_span = None
+            if lay is not None and auto_text_boost > 0.0:
+                text_span = next(((s[0], s[1]) for s in lay.segments if s[2] == "text"), None)
+
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,
                 "w": w,
                 "delta_log": cur_dl if mass_active else 0.0,
+                "kv_key": auto_kv_key if step_in_range else 1.0,
+                "kv_val": auto_kv_val if step_in_range else 1.0,
                 "pic_boost": float(pic_boost) if step_in_range else 0.0,
                 "img_spans": img_spans,
+                "text_boost": auto_text_boost if step_in_range else 0.0,
+                "text_span": text_span,
                 "ref_key_masks": fb_state["ref_key_masks"] or [],
                 "first_block": int(first_block),
                 "last_block": int(last_block),
@@ -1169,8 +1227,9 @@ class LFH3LocalMassControl:
                 if n == lo:
                     print(
                         f"[TARA-H3 LocalMass] step {n}: calls={c['calls']}, "
-                        f"eff_mass={eff_mass} (base={inside_mass}, tok_scale={token_scale:.2f}, auto_scale={auto_scale}, "
-                        f"large_hero={is_large_hero}, cov={cov*100:.1f}%, steps={lo}-{eff_hi}, "
+                        f"eff_mass={eff_mass} (base={inside_mass}, tok_scale={token_scale:.2f}, "
+                        f"kv={auto_kv_key:.2f}/{auto_kv_val:.2f}, txt_boost={auto_text_boost:.2f}, "
+                        f"auto_scale={auto_scale}, large_hero={is_large_hero}, cov={cov*100:.1f}%, steps={lo}-{eff_hi}, "
                         f"adaptive_fb={adaptive_feedback}), "
                         f"eff_sg={cur_eff_sg if not tara_sg_active else 1.0} (sigma>={sg_sigma_min}), "
                         f"active_tokens={int((w >= 0.5).sum())}/{w.numel()}",
