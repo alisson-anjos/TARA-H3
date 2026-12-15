@@ -2,7 +2,7 @@
   "id": "82ace061-19c9-4e89-baea-fcb699b236b1",
   "revision": 0,
   "last_node_id": 106,
-  "last_link_id": 39,
+  "last_link_id": 41,
   "nodes": [
     {
       "id": 1,
@@ -1293,7 +1293,7 @@
       ],
       "size": [
         400,
-        410
+        395
       ],
       "flags": {},
       "order": 13,
@@ -1641,127 +1641,81 @@
     },
     {
       "id": 13,
-      "type": "CFGGuider",
+      "type": "TARAH3JEPAGuider",
       "pos": [
         2485,
-        865
+        800
       ],
       "size": [
         400,
-        105
+        290
       ],
       "flags": {},
       "order": 16,
       "mode": 0,
       "showAdvanced": null,
       "properties": {
-        "cnr_id": "comfy-core",
-        "ver": "0.45.0",
-        "Node name for S&R": "CFGGuider",
-        "ue_properties": {
-          "widget_ue_connectable": {},
-          "input_ue_unconnectable": {},
-          "version": "7.5.1"
-        }
+        "Node name for S&R": "TARAH3JEPAGuider"
       },
       "inputs": [
         {
-          "color_off": null,
-          "color_on": null,
-          "dir": null,
-          "label": null,
-          "localized_name": "model",
-          "locked": null,
           "name": "model",
-          "nameLocked": null,
-          "removable": null,
-          "shape": null,
           "type": "MODEL",
-          "pos": null,
           "link": 38
         },
         {
-          "color_off": null,
-          "color_on": null,
-          "dir": null,
-          "label": null,
-          "localized_name": "positive",
-          "locked": null,
           "name": "positive",
-          "nameLocked": null,
-          "removable": null,
-          "shape": null,
           "type": "CONDITIONING",
-          "pos": null,
           "link": 14
         },
         {
-          "color_off": null,
-          "color_on": null,
-          "dir": null,
-          "label": null,
-          "localized_name": "negative",
-          "locked": null,
           "name": "negative",
-          "nameLocked": null,
-          "removable": null,
-          "shape": null,
           "type": "CONDITIONING",
-          "pos": null,
           "link": 15
         },
         {
-          "color_off": null,
-          "color_on": null,
-          "dir": null,
-          "label": null,
-          "localized_name": "cfg",
-          "locked": null,
-          "name": "cfg",
-          "nameLocked": null,
-          "removable": null,
-          "shape": null,
-          "type": "FLOAT",
-          "widget": {
-            "name": "cfg"
-          },
-          "link": null
+          "name": "images",
+          "type": "IMAGE",
+          "link": 40
+        },
+        {
+          "name": "where",
+          "type": "TARA_WHERE",
+          "shape": 7,
+          "link": 41
         }
       ],
       "outputs": [
         {
-          "color_off": null,
-          "color_on": null,
-          "dir": null,
-          "label": null,
-          "localized_name": "GUIDER",
-          "locked": null,
           "name": "GUIDER",
-          "nameLocked": null,
-          "removable": null,
-          "shape": null,
           "type": "GUIDER",
-          "pos": null,
-          "slot_index": 0,
           "links": [
             17
           ]
         }
       ],
       "widgets_values": [
-        1
-      ]
+        1.0,
+        0.03,
+        1.0,
+        0.5,
+        "0-4",
+        "taeh3.safetensors",
+        16,
+        false
+      ],
+      "title": "TARA H3 JEPA Guider (TAEH3 + V-JEPA 2)"
     },
     {
       "id": 14,
       "type": "RandomNoise",
       "pos": [
         2485,
-        650
+        610
       ],
       "size": [
         400,
-        90
+        82
       ],
       "flags": {},
       "order": 6,
@@ -1826,11 +1780,11 @@
       "type": "KSamplerSelect",
       "pos": [
         2485,
-        770
+        715
       ],
       "size": [
         400,
-        65
+        62
       ],
       "flags": {},
       "order": 7,
@@ -1894,11 +1848,11 @@
       "type": "SamplerCustomAdvanced",
       "pos": [
         2485,
-        1000
+        1115
       ],
       "size": [
         400,
-        120
+        115
       ],
       "flags": {},
       "order": 17,
@@ -2549,11 +2503,11 @@
       "type": "ManualSigmas",
       "pos": [
         2485,
-        505
+        480
       ],
       "size": [
         400,
-        115
+        105
       ],
       "flags": {},
       "order": 9,
@@ -2704,7 +2658,8 @@
           "links": [
             12,
             28,
-            29
+            29,
+            40
           ]
         },
         {
@@ -2774,7 +2729,7 @@
       "type": "TARAH3ShotIsolation",
       "pos": [
         1965,
-        1160
+        1200
       ],
       "size": [
         420,
@@ -2918,7 +2873,8 @@
           "type": "TARA_WHERE",
           "links": [
             31,
-            37
+            37,
+            41
           ],
           "slot_index": 0
         },
@@ -3020,7 +2976,7 @@
       ],
       "size": [
         420,
-        270
+        315
       ],
       "order": 55,
       "mode": 0,
@@ -3062,7 +3018,10 @@
         49,
         true,
         1.0,
-        0.3
+        0.3,
+        0.0,
+        true,
+        true
       ]
     },
     {
@@ -3070,11 +3029,11 @@
       "type": "Note",
       "pos": [
         0,
-        -295
+        -315
       ],
       "size": [
         1885,
-        245
+        265
       ],
       "flags": {},
       "order": 100,
@@ -3086,7 +3045,7 @@
         "text": ""
       },
       "widgets_values": [
-        "TRAINING-FREE, ZERO-MANUAL-MASK, 1-LINE-PROMPT UNIVERSAL VIDEO SWAP FOR MINIMAX-H3\n\n1. Load your source video (<Video 1>) and reference image (<Picture 1>) in Group 2.\n2. Write a simple 1-line instruction in 'H3 Swap Roles' (Group 3), e.g.:\n   - 'Transform phone into book.'\n   - 'Replace the woman with the pink hair woman'\n   - 'Replace bottle with orange energy drink can.'\n3. Run! Everything else (tracking, timed prompt, local mass & expression lock) is automatic.\n\nAUTO-DOWNLOADS (100% Native ComfyUI \u2014 ZERO transformers dependency):\n\u2022 Plato's Key (22.6 MB single file, embedded tokenizer) -> ComfyUI/models/clip_projections/\n\u2022 V-JEPA 2 ViT-L (14L partial load)                     -> ComfyUI/models/vjepa2/\n\u2022 OWLv2 Large / Base                                    -> ComfyUI/models/detection/owlv2/"
+        "TRAINING-FREE, ZERO-MANUAL-MASK, 1-LINE-PROMPT UNIVERSAL VIDEO SWAP FOR MINIMAX-H3\n\n1. Load your source video (<Video 1>) and reference image (<Picture 1>) in Group 2.\n2. Write a simple 1-line instruction in 'H3 Swap Roles' (Group 3), e.g.:\n   - 'Transform phone into book.'\n   - 'Replace the woman with the pink hair woman'\n   - 'Replace bottle with orange energy drink can.'\n3. Run! Everything else (tracking, timed prompt, local mass & expression lock) is automatic.\n\nAUTO-DOWNLOADS (100% Native ComfyUI \u2014 ZERO transformers dependency):\n\u2022 Plato's Key (22.6 MB single file, embedded tokenizer) -> ComfyUI/models/clip_projections/\n\u2022 V-JEPA 2 ViT-L (14L partial load)                     -> ComfyUI/models/vjepa2/\n\u2022 OWLv2 Large / Base                                    -> ComfyUI/models/detection/owlv2/\n\u2022 TAEH3 (JEPA Guider) -> ComfyUI/models/vae_approx/taeh3.safetensors (Kijai/MiniMax-H3-TAE)"
       ],
       "color": "#223344",
       "bgcolor": "#1a2634"
@@ -3096,11 +3055,11 @@
       "type": "Note",
       "pos": [
         1945,
-        -295
+        -315
       ],
       "size": [
         1420,
-        245
+        265
       ],
       "flags": {},
       "order": 101,
@@ -3200,11 +3159,11 @@
       "type": "Note",
       "pos": [
         2485,
-        1150
+        1255
       ],
       "size": [
         400,
-        135
+        165
       ],
       "flags": {},
       "order": 105,
@@ -3216,7 +3175,7 @@
         "text": ""
       },
       "widgets_values": [
-        "\u2022 ManualSigmas + lcm sampler + CFG 1.0 are tuned specifically for Pika H3 Flex LoRA.\n\u2022 Change the seed in RandomNoise to explore slight variations while keeping motion & scene locked."
+        "\u2022 TARA H3 JEPA Guider (~80 ms/step) uses TAEH3 + V-JEPA 2 (L10-14) to guide motion & dynamics during sampling.\n\u2022 Auto-downloads taeh3.safetensors from Kijai/MiniMax-H3-TAE into ComfyUI/models/vae_approx/.\n\u2022 Manual link: huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors"
       ],
       "color": "#2b4c5e",
       "bgcolor": "#1e3542"
@@ -3544,6 +3503,22 @@
       55,
       2,
       "STRING"
+    ],
+    [
+      40,
+      49,
+      0,
+      13,
+      3,
+      "IMAGE"
+    ],
+    [
+      41,
+      53,
+      0,
+      13,
+      4,
+      "TARA_WHERE"
     ]
   ],
   "floatingLinks": null,
@@ -3554,7 +3529,7 @@
         0,
         0,
         440,
-        1315
+        1445
       ],
       "color": "#2a4858",
       "font_size": 22
@@ -3565,7 +3540,7 @@
         500,
         0,
         865,
-        1315
+        1445
       ],
       "color": "#3f513b",
       "font_size": 22
@@ -3576,7 +3551,7 @@
         1425,
         0,
         460,
-        1315
+        1445
       ],
       "color": "#4e3b63",
       "font_size": 22
@@ -3587,7 +3562,7 @@
         1945,
         0,
         460,
-        1315
+        1445
       ],
       "color": "#61412d",
       "font_size": 22
@@ -3598,7 +3573,7 @@
         2465,
         0,
         440,
-        1315
+        1445
       ],
       "color": "#2b4c5e",
       "font_size": 22
@@ -3609,7 +3584,7 @@
         2965,
         0,
         400,
-        1315
+        1445
       ],
       "color": "#3d3d3d",
       "font_size": 22

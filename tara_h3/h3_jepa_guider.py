@@ -38,14 +38,20 @@ def _list_taeh3_models() -> list[str]:
     return ["taeh3.safetensors"]
 
 
+TAEH3_REPO_ID = "Kijai/MiniMax-H3-TAE"
+TAEH3_HF_FILE = "vae_approx/taeh3.safetensors"
+
+
 def _resolve_taeh3_path(taeh3_name: str) -> Path:
+    vae_approx_dir = None
     try:
         import folder_paths  # type: ignore
 
         full = folder_paths.get_full_path("vae_approx", taeh3_name)
         if full and Path(full).is_file():
             return Path(full)
-        candidate = Path(folder_paths.models_dir) / "vae_approx" / taeh3_name
+        vae_approx_dir = Path(folder_paths.models_dir) / "vae_approx"
+        candidate = vae_approx_dir / taeh3_name
         if candidate.is_file():
             return candidate
     except Exception:
@@ -53,9 +59,25 @@ def _resolve_taeh3_path(taeh3_name: str) -> Path:
     p = Path(taeh3_name)
     if p.is_file():
         return p
+    # Auto-download official taeh3.safetensors from Kijai/MiniMax-H3-TAE into ComfyUI/models/vae_approx/
+    if taeh3_name == "taeh3.safetensors":
+        target_dir = vae_approx_dir or (Path.home() / ".cache" / "tara_h3" / "vae_approx")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path = target_dir / "taeh3.safetensors"
+        if not target_path.is_file():
+            from huggingface_hub import hf_hub_download
+
+            print(
+                f"[TARA-H3 JEPAGuider] Downloading TAEH3 ({TAEH3_REPO_ID}/{TAEH3_HF_FILE}) -> {target_path}",
+                flush=True,
+            )
+            dl = Path(hf_hub_download(repo_id=TAEH3_REPO_ID, filename=TAEH3_HF_FILE))
+            target_path.write_bytes(dl.read_bytes())
+        return target_path
     raise FileNotFoundError(
         f"TAEH3 weights '{taeh3_name}' not found in ComfyUI/models/vae_approx/. "
-        "Place taeh3.safetensors in ComfyUI/models/vae_approx/ to use TARA H3 JEPA Guider."
+        "Download taeh3.safetensors from https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors "
+        "and place it in ComfyUI/models/vae_approx/."
     )
 
 
@@ -334,8 +356,9 @@ class TARAH3JEPAGuider:
         "dynamics (color-invariant — no purple CFG edge halos!).\n"
         "• Outside TARA_WHERE == 0: anchors the background scene to <Video 1>.\n\n"
         "Tips:\n"
-        "• Requires taeh3.safetensors in ComfyUI/models/vae_approx/.\n"
-        "• Start with guidance_scale = 0.10-0.20, motion_weight = 1.0, scene_weight = 0.5.\n"
+        "• Auto-downloads taeh3.safetensors from Kijai/MiniMax-H3-TAE into ComfyUI/models/vae_approx/ "
+        "(or download manually: https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors).\n"
+        "• Start with guidance_scale = 0.02-0.05, motion_weight = 1.0, scene_weight = 0.5.\n"
         "• Leave 'where' unconnected for full-video motion/style transfer.\n"
         "• If VRAM is tight (<= 16 GB), enable offload_after_step = True."
     )
@@ -436,7 +459,10 @@ class TARAH3JEPAGuider:
                     tae_list,
                     {
                         "default": tae_list[0],
-                        "tooltip": "TAEH3 tiny video decoder located in ComfyUI/models/vae_approx/ (e.g. taeh3.safetensors).",
+                        "tooltip": (
+                            "TAEH3 tiny video decoder in ComfyUI/models/vae_approx/ (auto-downloaded from "
+                            "https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors if missing)."
+                        ),
                     },
                 ),
                 "num_guide_frames": (

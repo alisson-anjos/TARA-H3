@@ -74,6 +74,8 @@ MiniMax-H3's video VAE packs every 17 pixel frames into 5 latent frames with exa
   ComfyUI/models/
   ├── clip_projections/
   │   └── h3_swap_roles_qwen3vl_pk.safetensors
+  ├── vae_approx/
+  │   └── taeh3.safetensors
   ├── vjepa2/vjepa2-vitl-fpc64-256/
   │   ├── config.json
   │   └── model.safetensors
@@ -107,14 +109,22 @@ MiniMax-H3's video VAE packs every 17 pixel frames into 5 latent frames with exa
 ### `LFH3AutoTimedPrompt`
 Converts `(source, replacement)` + active/inactive/macro spans from `TARA_WHERE` into MiniMax-H3's native structured edit format (`object_swap:` / `character_swap:` with exact `[start - end]` timestamps, `"Never copy the background or setting of <Picture 1>."`, and automatic `"Extreme macro close-up"` phrasing when a shot fills `>= 75%` of the frame).
 
-### `LFH3LocalMassControl` (Per-Token `plan.mass_log` + Auto Structure Guidance)
-Instead of blurring K/V, suppressing `<Picture 1>`, or blending latents (which cause double-exposure ghosts and color drift), `LFH3LocalMassControl` applies a **1D per-token `plan.mass_log`** inside `minimax_h3_temporal_fast.py`:
+### `LFH3LocalMassControl` (Per-Token `plan.mass_log` + `<Picture 1>` Background Suppression + Auto Structure Guidance)
+Instead of blurring K/V, suppressing `<Picture 1>` globally, or blending latents (which cause double-exposure ghosts and color drift), `LFH3LocalMassControl` applies a **1D per-token `plan.mass_log`** inside `minimax_h3_temporal_fast.py`:
 
-- **Outside `where == 0`:** `mass_log = 0.0` — **bit-for-bit identical** to native MiniMax-H3 + TARA-H3 (background, lighting, hands, text, and cutaway shots stay completely untouched).
+- **Outside `where == 0`:** `mass_log = 0.0` — **bit-for-bit identical** to native MiniMax-H3 + TARA-H3 (background, lighting, hands, splashes, text, and cutaway shots stay completely untouched).
+- **Automatic `<Picture 1>` Background Token Suppression (`mask_ref_bg = True`, default):** detects border-connected background tokens inside `<Picture 1>`'s own latent via flood-fill and excludes them directly from DiT attention (`ref_key_masks`) so studio/white/garage backdrops in `<Picture 1>` never paste onto the video while internal object details remain intact.
 - **Inside `where == 1` (`auto_scale = True`, default):**
   - **Small/medium objects (`cov < 45%`) & macro product commercials:** `eff_mass = 0.02` across `steps = 0-5` so high-contrast printed labels/logos never reappear on late steps.
-  - **Large hero subjects & close-up faces (`is_person` or `cov >= 45%`, non-macro):** smoothly ramps `eff_mass` to `0.55–0.65` on `steps = 0-1` and automatically enables **TARA Structure Guidance (`w = 1.65` at `sigma >= 0.30`)** — locking eyebrows, eye gaze, mouth micro-expressions, hands, and original scene background.
+  - **Large hero subjects & close-up faces (`is_person` or `cov >= 45%`, non-macro):** smoothly ramps `eff_mass` to `0.55–0.65` on `steps = 0-1` and automatically enables **TARA Structure Guidance (`w = 1.65` at `sigma >= 0.30`)** for people/faces only — locking eyebrows, eye gaze, mouth micro-expressions, hands, and original scene background without color halos on high-contrast products.
+- **Beyond swaps:** Because `LFH3LocalMassControl` accepts any `TARA_WHERE` (from OWLv2+V-JEPA 2 or any ComfyUI `MASK`), it also works for **virtual try-on / clothes**, **background replacement** (`InvertMask` → `LFH3MaskToWhereMap`), **video object removal / inpainting**, and **localized VFX / re-texturing**.
 - **Manual override:** Set `auto_scale = False` to control `inside_mass`, `steps`, `structure_guidance`, `sg_sigma_min`, and `pic_boost` directly.
+
+### `TARAH3JEPAGuider` (Real-Time Inference-Time JEPA Guidance via TAEH3 + V-JEPA 2)
+Drop-in replacement for `CFGGuider` on `SamplerCustomAdvanced`:
+- **How it works:** On every active denoising step (`steps = "0-4"`), decodes `x0_pred` on CUDA via **`TAEH3`** (`~2–4 ms`), extracts spatially centered **V-JEPA 2 (layers 10–14)** features (`~75 ms` fwd+bwd), and applies a norm-stabilized gradient step (`guidance_scale = 0.03`) matching **temporal dynamics** (`d_t h_pred` vs `d_t h_ref`) inside `where == 1` and anchoring the scene outside `where == 0` — locking motion and expressions without RGB CFG halos.
+- **TAEH3 Model (auto-downloaded or manual):** [`Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors`](https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors) → `ComfyUI/models/vae_approx/taeh3.safetensors`.
+- **Full-video motion transfer:** Leave `where` disconnected to guide motion/dynamics across the entire video.
 
 ---
 
