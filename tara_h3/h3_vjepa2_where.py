@@ -567,11 +567,44 @@ def refine_occlusions_with_predictor(
                 (pos_t[is_ctx], pos_h[is_ctx], pos_w[is_ctx]),
                 (pos_t[is_tgt], pos_h[is_tgt], pos_w[is_tgt]),
             )[0].float()
-            pred_sim = F.cosine_similarity(tgt_pred, obj_proto.unsqueeze(0), dim=-1)  # [N_tgt]
+            h_tgt_obs = h_full[0, is_tgt].float()
 
-            # Build recovered mask on the 8x16x16 grid for occluded tubelets
+            # Two-signal Predictor recovery:
+            # 1) pred_sim: where the 12-layer Predictor imagines the visible object moves (handles occlusions)
+            # 2) obs_sim: where observed V-JEPA 2 features still match the object (handles motion blur / clothing shifts)
+            pred_sim = F.cosine_similarity(tgt_pred, obj_proto.unsqueeze(0), dim=-1)  # [N_tgt]
+            obs_sim = F.cosine_similarity(h_tgt_obs, obj_proto.unsqueeze(0), dim=-1)  # [N_tgt]
+            fused_sim = 0.5 * pred_sim + 0.5 * obs_sim
+
+            # Build recovered mask on the 8x16x16 grid for empty tubelets using both
+            # absolute threshold and per-tubelet saliency (stands out >1.6 std above frame background)
             rec_8 = torch.zeros((8, 16, 16), dtype=torch.float32, device=dev)
-            rec_8[pos_t[is_tgt], pos_h[is_tgt], pos_w[is_tgt]] = (pred_sim >= float(pred_threshold)).float()
+            tgt_t = pos_t[is_tgt]
+            tgt_h = pos_h[is_tgt]
+            tgt_w = pos_w[is_tgt]
+            for ti in range(8):
+                if vis_tube[ti]:
+                    continue
+                sel = tgt_t == ti
+                if not bool(sel.any()):
+                    continue
+                fs = fused_sim[sel]
+                ps = pred_sim[sel]
+                mu = fs.mean()
+                sd = fs.std().clamp(min=1e-4)
+                z = (fs - mu) / sd
+                # Require either strong direct predictor match OR strong localized fused peak
+                hit = (ps >= float(pred_threshold)) | ((fs >= float(pred_threshold) - 0.10) & (z >= 1.6))
+                if int(hit.sum().item()) >= 4:
+                    rec_8[ti, tgt_h[sel][hit], tgt_w[sel][hit]] = 1.0
+
+            print(
+                f"[TARA-H3 Predictor] empty_tubes={int((~vis_tube).sum())}/8, "
+                f"pred_max={float(pred_sim.max().item()):.3f}, obs_max={float(obs_sim.max().item()):.3f}, "
+                f"fused_max={float(fused_sim.max().item()):.3f}, rec_tokens={int(rec_8.sum().item())}",
+                flush=True,
+            )
+
             # Map back to [T, h, w] ONLY on currently empty latent frames
             rec_full = F.interpolate(
                 rec_8[None, None],

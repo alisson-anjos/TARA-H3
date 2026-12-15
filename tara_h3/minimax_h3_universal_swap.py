@@ -958,6 +958,14 @@ class LFH3LocalMassControl:
             eff_sg = 1.65
 
         w = where.flatten().float()
+        n_vid_tokens = int(w.numel())
+        token_scale = 1.0
+        if auto_scale and n_vid_tokens > 10584:
+            # Softmax mass on <Video 1> grows linearly with video token count while <Picture 1>
+            # stays constant; normalize eff_mass so 10-15s and 0.50+ MP clips keep the same
+            # <Video 1> vs <Picture 1> attention ratio as the calibrated 0.25 MP / 6s baseline.
+            token_scale = 10584.0 / float(n_vid_tokens)
+            eff_mass = max(0.02, round(eff_mass * token_scale, 4))
         delta_log_scalar = math.log(max(1e-4, eff_mass))
         if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
             is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
@@ -977,7 +985,14 @@ class LFH3LocalMassControl:
         video_index = int(tara_marker.get("video_index", 1)) if tara_marker else 1
         step = _StepCounter()
         free_cache = [None, None]
-        fb_state = {"ref_norm": None, "dl_override": None, "override_on": False, "ref_key_masks": None}
+        fb_state = {
+            "ref_norm": None,
+            "dl_override": None,
+            "override_on": False,
+            "ref_key_masks": None,
+            "slow_schedule": False,
+            "s0": None,
+        }
 
         def _compute_ref_image_fg_mask(img_latent, h_i: int, w_i: int) -> torch.Tensor | None:
             """Border-connected background suppression in <Picture 1> latent space (<0.5 ms).
@@ -1035,11 +1050,24 @@ class LFH3LocalMassControl:
 
         def wrapper(fn, args):
             n = step(args)
+            sigma = float(args["timestep"].flatten()[0])
             if n == 0:
                 fb_state["ref_norm"] = None
                 fb_state["dl_override"] = None
                 fb_state["override_on"] = False
                 fb_state["ref_key_masks"] = None
+                fb_state["slow_schedule"] = False
+                fb_state["s0"] = sigma
+            elif n == 1 and auto_scale:
+                # Detect multi-step gentle schedules (e.g. DMAD 8-step euler+beta or Base 20-step
+                # euler+simple where step 1 sigma is still >= 0.985, vs 6-step Pika Flex lcm at 0.973).
+                if sigma >= 0.985:
+                    fb_state["slow_schedule"] = True
+                    print(
+                        f"[TARA-H3 LocalMass] detected multi-step schedule (step 1 sigma={sigma:.3f}); "
+                        f"switching auto_scale to sigma-based gating",
+                        flush=True,
+                    )
 
             payload = args["c"].get("minimax_payload") or {}
             if adaptive_feedback and auto_scale and w3.ndim == 3 and fb_state["ref_norm"] is None:
@@ -1085,29 +1113,48 @@ class LFH3LocalMassControl:
 
             from .h3_jepa_guider import JEPA_CLOSED_LOOP_STATE
 
-            if JEPA_CLOSED_LOOP_STATE.get("active") and JEPA_CLOSED_LOOP_STATE.get("dl_per_token") is not None and not is_person:
-                jepa_dl = JEPA_CLOSED_LOOP_STATE["dl_per_token"]
-                base_dl = dl_early if n <= lo + 2 else dl_late
-                if torch.is_tensor(base_dl):
-                    cur_dl = torch.minimum(base_dl, jepa_dl)
-                else:
-                    cur_dl = torch.minimum(torch.tensor(float(base_dl)), jepa_dl)
-                is_on = True
-            elif fb_state["override_on"] and fb_state["dl_override"] is not None:
-                cur_dl = fb_state["dl_override"]
-                is_on = True
+            if fb_state["slow_schedule"] and auto_scale:
+                step_in_range = (sigma >= 0.85) if is_large_hero else (sigma >= 0.25)
+                base_dl = math.log(max(1e-4, min(eff_mass, 0.08))) if is_large_hero else dl_early
+                cur_eff_sg = 1.0
             else:
-                cur_dl = dl_early if n <= lo + 2 else dl_late
-                is_on = (
-                    (lo <= n <= eff_hi and (abs(eff_mass - 1.0) > 1e-3 or float(pic_boost) > 0.0))
-                    or bool(fb_state["ref_key_masks"])
-                )
+                step_in_range = lo <= n <= eff_hi
+                base_dl = dl_early if n <= lo + 2 else dl_late
+                cur_eff_sg = eff_sg
+
+            jepa_override = bool(
+                JEPA_CLOSED_LOOP_STATE.get("active")
+                and JEPA_CLOSED_LOOP_STATE.get("dl_per_token") is not None
+                and (not is_person or fb_state["slow_schedule"])
+            )
+            fb_override = bool(fb_state["override_on"] and fb_state["dl_override"] is not None)
+
+            if jepa_override:
+                jepa_dl = JEPA_CLOSED_LOOP_STATE["dl_per_token"]
+                if is_person:
+                    jepa_dl = torch.clamp(jepa_dl, min=math.log(0.10))
+                if step_in_range:
+                    if torch.is_tensor(base_dl):
+                        cur_dl = torch.minimum(base_dl, jepa_dl)
+                    else:
+                        cur_dl = torch.minimum(torch.tensor(float(base_dl)), jepa_dl)
+                else:
+                    cur_dl = jepa_dl
+                mass_active = True
+            elif fb_override:
+                cur_dl = fb_state["dl_override"]
+                mass_active = True
+            else:
+                cur_dl = base_dl
+                mass_active = step_in_range and (abs(eff_mass - 1.0) > 1e-3 or float(pic_boost) > 0.0)
+
+            is_on = mass_active or bool(fb_state["ref_key_masks"])
 
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,
                 "w": w,
-                "delta_log": cur_dl if lo <= n <= eff_hi else 0.0,
-                "pic_boost": float(pic_boost) if lo <= n <= eff_hi else 0.0,
+                "delta_log": cur_dl if mass_active else 0.0,
+                "pic_boost": float(pic_boost) if step_in_range else 0.0,
                 "img_spans": img_spans,
                 "ref_key_masks": fb_state["ref_key_masks"] or [],
                 "first_block": int(first_block),
@@ -1122,16 +1169,15 @@ class LFH3LocalMassControl:
                 if n == lo:
                     print(
                         f"[TARA-H3 LocalMass] step {n}: calls={c['calls']}, "
-                        f"eff_mass={eff_mass} (base={inside_mass}, auto_scale={auto_scale}, "
+                        f"eff_mass={eff_mass} (base={inside_mass}, tok_scale={token_scale:.2f}, auto_scale={auto_scale}, "
                         f"large_hero={is_large_hero}, cov={cov*100:.1f}%, steps={lo}-{eff_hi}, "
                         f"adaptive_fb={adaptive_feedback}), "
-                        f"eff_sg={eff_sg if not tara_sg_active else 1.0} (sigma>={sg_sigma_min}), "
+                        f"eff_sg={cur_eff_sg if not tara_sg_active else 1.0} (sigma>={sg_sigma_min}), "
                         f"active_tokens={int((w >= 0.5).sum())}/{w.numel()}",
                         flush=True,
                     )
 
-            sigma = float(args["timestep"].flatten()[0])
-            if eff_sg > 1.0 and not tara_sg_active and sigma >= float(sg_sigma_min):
+            if cur_eff_sg > 1.0 and not tara_sg_active and sigma >= float(sg_sigma_min):
                 conds = args["c"]
                 payload = conds.get("minimax_payload")
                 native = payload.get("layout") if isinstance(payload, dict) else None
@@ -1141,12 +1187,12 @@ class LFH3LocalMassControl:
                     if free_cache[0] is not native:
                         free_cache[:] = [native, nt.structure_free_payload(payload, native, video_index)]
                         print(
-                            f"[TARA-H3 LocalMass] auto structure guidance w={eff_sg:g} at sigma >= {sg_sigma_min:g}",
+                            f"[TARA-H3 LocalMass] auto structure guidance w={cur_eff_sg:g} at sigma >= {sg_sigma_min:g}",
                             flush=True,
                         )
                     free_args = dict(args, c=dict(conds, minimax_payload=free_cache[1]))
                     free = fn(free_args["input"], free_args["timestep"], **free_args["c"])
-                    result = nt.structure_guided(result, free, eff_sg)
+                    result = nt.structure_guided(result, free, cur_eff_sg)
 
             # Closed-loop latent feedback: inspect x0_pred vs <Video 1> inside vs outside mask
             if adaptive_feedback and auto_scale and w3.ndim == 3 and fb_state["ref_norm"] is not None:
