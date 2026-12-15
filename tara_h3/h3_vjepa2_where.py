@@ -16,9 +16,10 @@ except ImportError:  # pragma: no cover
     np = None  # type: ignore
 import torch
 import torch.nn.functional as F
-from typing import TYPE_CHECKING
-if TYPE_CHECKING:
+try:
     from PIL import Image
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore
 
 DEFAULT_VJEPA2_ID = "facebook/vjepa2-vitl-fpc64-256"
 DEFAULT_OWLV2_ID = "google/owlv2-base-patch16-ensemble"

@@ -21,9 +21,10 @@ try:
     import numpy as np
 except ImportError:  # pragma: no cover
     np = None  # type: ignore
-from typing import TYPE_CHECKING
-if TYPE_CHECKING:
+try:
     from PIL import Image
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
