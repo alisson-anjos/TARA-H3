@@ -133,3 +133,85 @@ pip install tokenizers safetensors huggingface_hub pillow numpy
 | First frames leak `<Picture 1>` background on a single-shot video | Set `TARAH3ShotIsolation` `cross = 1.0` (prevents false shot splits on single-shot clips). |
 | Compound source noun got trimmed (e.g. `"snack bag"` → `"bag"`) | Switch `LFH3SwapRoles` `mode` to `manual` and type the full compound phrase in `source`. |
 | Want stronger/weaker replacement or custom expression lock | Set `auto_scale = False` on `LFH3LocalMassControl` and tune `inside_mass`, `steps`, and `structure_guidance`. |
+
+---
+
+## 5. How Per-Token `mass_log` + Auto Structure Guidance Works Inside the DiT
+
+```mermaid
+flowchart TD
+    Q["Target Query Token q(t, y, x)<br/>in DiT Attention Block (0..49)"] --> CHK{"where(t, y, x) == 1?"}
+    CHK -->|No: Background / Hands / Cutaway| BG["mass_log = 0.0<br/>Bit-for-bit native H3 + TARA"]
+    CHK -->|Yes: Target Object / Subject| FG{"auto_scale Regime"}
+    FG -->|"Small/Medium Object (cov &lt; 45%)<br/>or Macro Commercial"| OBJ["mass_log = log(0.02)<br/>steps 0-5 (all 6 steps)<br/>Erases high-contrast logos/labels"]
+    FG -->|"Large Hero / Person / Face<br/>(is_person or cov &gt;= 45%)"| HERO["mass_log = log(0.55..0.65)<br/>steps 0-1 + Auto Structure Guidance<br/>w = 1.65 (sigma &gt;= 0.30)<br/>Locks eyebrows, mouth, hands &amp; scene"]
+    BG --> MERGE["Exact LSE Merge:<br/>merge(rest, video1_acc, native_lse + mass_log)"]
+    OBJ --> MERGE
+    HERO --> MERGE
+```
+
+Inside `tara_h3/minimax_h3_temporal_fast.py`:
+```python
+ml = getattr(plan, "mass_log", 0.0)
+if torch.is_tensor(ml):
+    ml = ml[start - ta : stop - ta][None, None, :]
+acc, _ = merge(rest[0], rest[1], acc, native_lse + ml)
+```
+Because `mass_log` operates solely on the exact log-sum-exp normalizer of `<Video 1>` during TARA's `redistribute` merge:
+- **No K/V blurring or projection corruption.**
+- **No negative `<Picture 1>` bias outside the object** (zero color shift on shirts/sunglasses/sky).
+- **No denoised-space latent blending** (zero double-exposure transparency).
+
+---
+
+## 6. Research Log: Everything We Experimented & Why Alternatives Were Rejected
+
+This section documents every mechanism tested during development so future contributors know what worked, what failed, and why.
+
+### A. Tracking & Alignment Findings
+1. **V-JEPA 2 Layer Sweep (`L24` vs `L10–14` Spatially Centered):**
+   - Final layer (`L24`) gave poor object-vs-cutaway separation (`gap = +0.068`).
+   - Intermediate layers `(10, 12, 14)` spatially centered per tubelet (`h - h.mean(dim=(1,2))`) raised separation to **`gap = +0.223`** (`0.748` on phone frames vs `0.380` on countdown cutaways).
+2. **H3 VAE Temporal Stride Drift:**
+   - Approximating latent-to-pixel frames with `4*t - 3` drifted by up to **18 frames (0.75 s)** on 141-frame videos.
+   - Exact H3 VAE `(1, 4, 4, 4, 4)` mapping per 17-frame group (`latent_of`, `latent_to_pixel_frame`, `latent_frame_span`) plus cut-boundary union eliminated all drift.
+3. **Why Spatially Centered V-JEPA 2 Missed Macro Close-Ups (`1.mp4`, `f=0..60`):**
+   - When a product fills 100% of the screen, subtracting the frame mean (`h - h.mean`) subtracts the object itself (`sim = 0.21–0.39`, indistinguishable from empty cutaways `0.24–0.31`).
+   - Comparing an 8×8×8 RGB histogram of the OWLv2-detected object pixels against undetected frames separated macro object frames (**`0.70–0.98`**) cleanly from unrelated cutaways (**`0.25–0.26`**) in `< 2 ms` on CPU with zero extra models.
+4. **Why OWLv2 Rectangular Boxes Leaked Background in Close-Up Portraits:**
+   - On close-up faces (`3237030977460759_1.mp4`), OWLv2's bounding box + `margin=1` covered `100.0%` of tokens (including the beige wall corners), letting `<Picture 1>`'s white backdrop leak into the wall.
+   - Refining large boxes (`box_cov >= 0.50`) via V-JEPA 2 foreground-vs-corner-background similarity reduced coverage from `100.0%` to **`47.9%`**, keeping the original beige wall bit-for-bit intact.
+5. **OWLv2 Base vs Large Benchmark (42 latent frames):**
+   - `2181499815803932.mp4` (`woman`, turning around): Base `13/42` (`6.8 s`) vs **Large `42/42`** (`18.1 s`).
+   - `shots_20.mp4` (`phone`): Base `28/42` (`2.6 s`) vs Large `28/42` (`7.1 s`).
+   - Both are exposed via the `owl_model` dropdown on `LFH3VJepa2WhereMap`.
+
+### B. Abandoned DiT Control Mechanisms (Do Not Repeat)
+| Approach Tested | Observed Failure Mode |
+|---|---|
+| 1-step H3 diffusion probe (`TARAH3WhereProbe`) on small objects | Picked person/face blocks `[17, 14, 19]`, expanded to `43–100%`, froze scene after frame 48. |
+| `_hold_scene` (`scene = 3.0` in `minimax_h3_where_swap.py`) | Merged `flash_with_lse` without TARA temporal bias, corrupting attention and erasing the subject. |
+| Negative `reference_biases` (`pic_suppress = 8.0` outside mask) | Corrupted global color/outfit (blue shirt turned white, sunglasses vanished, countdown timing drifted). |
+| `LFH3VJepa2LatentAnchor` + `LFH3VJepa2EraseRef` + `frame_level=True` | Double-exposure transparency (basket visible through book), ghost pedestrians, blurred faces/arms. |
+| Per-head visual routing (`A, B, C`) | `0/31` book detections on `shots_20.mp4`. |
+| `inside_mass = 0.15` only on `steps = 0-3` for high-contrast product ads | Steps `4-5` restored `mass = 1.0` and reconstructed the original `OSHEE` / `POPCORN CHICKEN` logos. Solved by `0.02` across `steps = 0-5` inside tight boxes. |
+| `inside_mass = 0.02` across `steps = 0-5` on large subjects (`>= 45%`, e.g., doll → police cat) | Starved `<Video 1>` globally and let `<Picture 1>`'s garage background replace the bedroom. Solved by the large-hero regime (`0.55–0.65`, `steps = 0-1`, `SG = 1.65`). |
+| `TARAH3ShotIsolation` (`cross = 0.3`) false-splitting a single-shot clip (`0-7, 8-41`) | Isolated `f=0..25` around the I-frame `t=0`, causing `<Picture 1>`'s background to leak into the opening frames. Solved with `cross = 1.0` + `"Never copy the background or setting of <Picture 1>."`. |
+
+### C. Native ComfyUI Loader Parity (`tara_h3/h3_native_vision.py`, Zero `transformers`)
+| Model | Reference (`transformers`) vs Native ComfyUI (`h3_native_vision.py`) |
+|---|---|
+| **V-JEPA 2 ViT-L** (Layers 10, 12, 14; 14L partial load) | `cosine = 1.000000`, `max_abs_diff = 0.00000` on all 3 layers |
+| **OWLv2 Base (`patch16`)** | Score diff `< 0.03`, box IoU `> 0.98` |
+| **OWLv2 Large (`patch14`)** | Score diff `< 0.02`, box IoU `> 0.99` |
+| **E2E (`sys.modules["transformers"] = None`)** | `LFH3SwapRoles` + `OWLv2` + `V-JEPA 2` + `fuse_owlv2_vjepa2_where_map` passed cleanly |
+
+### D. Validated End-to-End Scenarios (100% Automatic Defaults)
+1. **Small object + empty cutaway** (`shots_20.mp4`, `"Transform phone into book."`, 141f) — clean book, countdown cutaway preserved.
+2. **Medium object** (`lfpilot_computer_book.mp4`, `"Transform computer into book."`, 39f) — clean book, scene-neutral.
+3. **7-scene multi-instance product commercial** (1–3 `OSHEE` bottles → orange `Monster` cans across splashes/fruit/music notes) — all 7 scenes swapped.
+4. **Macro-intro + open-shot product commercial** (`1.mp4`, `"Replace package with book."`, 0.0s–5.88s) — macro book pages/cover + tight-box open shots preserving exact hands and motion.
+5. **Full-body person turning around** (`2181499815803932.mp4`, kitchen) — `42/42` continuous latent frames, zero revert when turning away.
+6. **Close-up portrait with facial micro-expressions** (`3237030977460759_1.mp4`) — beige wall preserved via V-JEPA 2 silhouette + clean outfit + eyebrows & mouth locked via auto `structure_guidance = 1.65`.
+7. **Non-human character swap with SuperSAM** (`28780885112439129_1.mp4`, `"Replace the doll with police cat."`) — `f=0..140` police cat held by original hands in original bedroom, zero garage leak.
+
