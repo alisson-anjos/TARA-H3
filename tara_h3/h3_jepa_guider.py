@@ -374,14 +374,14 @@ class TARAH3JEPAGuider:
                 "guidance_scale": (
                     "FLOAT",
                     {
-                        "default": 0.15,
+                        "default": 0.03,
                         "min": 0.0,
-                        "max": 2.0,
+                        "max": 1.0,
                         "step": 0.01,
                         "tooltip": (
                             "Strength of the norm-stabilized JEPA gradient update on x0_pred (0.0 = off). "
-                            "Tip: 0.10-0.20 locks motion & facial expressions cleanly; raise to 0.25-0.40 for stronger motion lock; "
-                            "lower to 0.05-0.10 if the video looks slightly soft."
+                            "Tip: 0.02-0.05 locks motion & facial expressions subtly without pulling old textures back; "
+                            "avoid values > 0.12 unless you want very strong motion lock."
                         ),
                     },
                 ),

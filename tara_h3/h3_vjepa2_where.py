@@ -370,32 +370,47 @@ def fuse_owlv2_vjepa2_where_map(
         if owl_active[t]:
             box_m = owl_map[t] >= frame_owl_thr[t]
             box_cov = float(box_m.float().mean().item())
-            if box_cov >= 0.50 and h >= 6 and w >= 6:
-                # Large bounding box (e.g. close-up portrait): refine rectangular box into
-                # foreground silhouette using V-JEPA 2 features so background wall corners
-                # stay 0.0 (preserving original background bit-for-bit).
-                is_large = True
+            if box_cov >= 0.12 and h >= 6 and w >= 6:
+                # Zero-SAM silhouette refinement: compare each token inside the OWLv2 box
+                # against the box's inner core (foreground) vs immediate outer ring / corners
+                # (background + splashes) in V-JEPA 2 space so rectangular box corners stay 0.0.
+                is_large = box_cov >= 0.20
                 feat_t = aligned[t]  # (h, w, D)
-                outside = ~box_m
-                tl = feat_t[:2, :2].reshape(-1, feat_t.shape[-1])
-                tr = feat_t[:2, -2:].reshape(-1, feat_t.shape[-1])
-                tl_mean = F.normalize(tl.mean(dim=0), dim=-1)
-                tr_mean = F.normalize(tr.mean(dim=0), dim=-1)
+                ys, xs = torch.where(box_m)
+                y0, y1 = int(ys.min().item()), int(ys.max().item()) + 1
+                x0, x1 = int(xs.min().item()), int(xs.max().item()) + 1
+                bh, bw = y1 - y0, x1 - x0
+                cy0 = y0 + bh // 4
+                cy1 = max(cy0 + 1, y1 - bh // 4)
+                cx0 = x0 + bw // 4
+                cx1 = max(cx0 + 1, x1 - bw // 4)
+
+                # Outer ring around box (2 tokens wide) captures local backdrop & water splashes
+                ring_m = F.max_pool2d(box_m.float()[None, None], kernel_size=5, stride=1, padding=2)[0, 0] > 0.5
+                ring_m = ring_m & (~box_m)
                 bg_vecs = []
-                if int(outside.sum().item()) >= 2:
-                    bg_vecs.append(feat_t[outside])
-                if float((tl_mean * tr_mean).sum().item()) > 0.30:
-                    bg_vecs.append(tl)
-                    bg_vecs.append(tr)
+                if int(ring_m.sum().item()) >= 4:
+                    bg_vecs.append(feat_t[ring_m])
+                else:
+                    outside = ~box_m
+                    if int(outside.sum().item()) >= 2:
+                        bg_vecs.append(feat_t[outside])
+                    tl = feat_t[:2, :2].reshape(-1, feat_t.shape[-1])
+                    tr = feat_t[:2, -2:].reshape(-1, feat_t.shape[-1])
+                    tl_mean = F.normalize(tl.mean(dim=0), dim=-1)
+                    tr_mean = F.normalize(tr.mean(dim=0), dim=-1)
+                    if float((tl_mean * tr_mean).sum().item()) > 0.30:
+                        bg_vecs.append(tl)
+                        bg_vecs.append(tr)
+
                 if bg_vecs:
                     bg_proto = F.normalize(torch.cat(bg_vecs, dim=0).mean(dim=0), dim=-1)
-                    cy0, cy1 = h // 4, max(h // 4 + 1, (3 * h) // 4)
-                    cx0, cx1 = w // 4, max(w // 4 + 1, (3 * w) // 4)
                     fg_proto = F.normalize(feat_t[cy0:cy1, cx0:cx1].reshape(-1, feat_t.shape[-1]).mean(dim=0), dim=-1)
                     fg_sim = (feat_t * fg_proto.view(1, 1, -1)).sum(dim=-1)
                     bg_sim = (feat_t * bg_proto.view(1, 1, -1)).sum(dim=-1)
                     refined = box_m & (fg_sim >= bg_sim - 0.02)
-                    m = refined if int(refined.sum().item()) >= max(4, int(0.25 * h * w)) else box_m
+                    min_keep = max(4, int(0.30 * float(box_m.sum().item())))
+                    m = refined if int(refined.sum().item()) >= min_keep else box_m
                 else:
                     m = box_m
             else:

@@ -74,11 +74,11 @@ def merge(a,la,b,lb):
 SHOTS={'ranges':None,'cross':0.0}
 
 
-def attention(q,k,v,plan,flash=flash_with_lse,frame_chunk=8,reference_biases=None):
+def attention(q,k,v,plan,flash=flash_with_lse,frame_chunk=8,reference_biases=None,ref_key_masks=None):
     if q.shape[0]!=1 or q.shape[2]!=k.shape[2] or q.shape!=v.shape:
         raise ValueError('Fast native temporal attention currently requires one packed self-attention sequence')
     shots=SHOTS['ranges'];cross=SHOTS['cross']
-    if plan.cap==0 and not reference_biases and not shots:
+    if plan.cap==0 and not reference_biases and not ref_key_masks and not shots:
         return flash(q,k,v)[0]
     out=torch.empty_like(q)
     sa,sb,ta,tb=plan.source_start,plan.source_stop,plan.target_start,plan.target_stop
@@ -87,12 +87,18 @@ def attention(q,k,v,plan,flash=flash_with_lse,frame_chunk=8,reference_biases=Non
         if hi>lo:out[:,:,lo:hi]=flash(q[:,:,lo:hi],k,v)[0]
     # Split non-motion keys at native image boundaries. Log gains can vary by
     # target query (tracked mask), while each partition retains an exact LSE.
-    cuts=sorted({0,sa,sb,k.shape[2],*[x for a,b,_ in (reference_biases or []) for x in (a,b)],*((ta,tb) if shots else ())})
+    cuts=sorted({
+        0,sa,sb,k.shape[2],
+        *[x for a,b,_ in (reference_biases or []) for x in (a,b)],
+        *[x for a,b,_ in (ref_key_masks or []) for x in (a,b)],
+        *((ta,tb) if shots else ()),
+    })
     key_parts=[]
     for lo,hi in zip(cuts,cuts[1:]):
         if hi<=lo or (lo>=sa and hi<=sb):continue
         gain=next((g for a,b,g in (reference_biases or []) if a<=lo and hi<=b),None)
-        key_parts.append((lo,hi,gain))
+        km=next((m[lo-a:hi-a] for a,b,m in (ref_key_masks or []) if a<=lo and hi<=b),None)
+        key_parts.append((lo,hi,gain,km))
     heads,dim=q.shape[1],q.shape[-1]
     qframes=q[:,:,ta:tb].reshape(1,heads,plan.frames,plan.target_frame_rows,dim)[0].permute(1,0,2,3)
     kframes=k[:,:,sa:sb].reshape(1,heads,plan.frames,plan.source_frame_rows,dim)[0].permute(1,0,2,3)
@@ -114,14 +120,19 @@ def attention(q,k,v,plan,flash=flash_with_lse,frame_chunk=8,reference_biases=Non
         # Positive baseline: all motion keys downweighted by exp(-cap).
         acc,lse=flash(query,k[:,:,sa:sb],v[:,:,sa:sb]);native_lse=lse;lse=lse-plan.cap
         rest=None
-        for lo,hi,gain in key_parts:
+        for lo,hi,gain,km in key_parts:
             pieces=[(lo,hi,0.0)]
             if shots and lo>=ta and hi<=tb:   # generated video: own shot, other shots at weight `cross`
                 pieces=[(max(lo,shot_lo),min(hi,shot_hi),0.0)]
                 if cross>0:pieces+=[(lo,min(hi,shot_lo),math.log(cross)),(max(lo,shot_hi),hi,math.log(cross))]
             for plo,phi,bias in pieces:
                 if phi<=plo:continue
-                part,pl=flash(query,k[:,:,plo:phi],v[:,:,plo:phi])
+                kk=k[:,:,plo:phi];vv=v[:,:,plo:phi]
+                if km is not None and plo==lo and phi==hi:
+                    km_dev=km.to(kk.device)
+                    if not km_dev.any():continue
+                    kk=kk[:,:,km_dev];vv=vv[:,:,km_dev]
+                part,pl=flash(query,kk,vv)
                 if bias:pl=pl+bias
                 if gain is not None:
                     pl=pl+gain[start-ta:stop-ta][None,None,:]

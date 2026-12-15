@@ -694,6 +694,10 @@ def _install_local_mass():
             for ia, ib in c["img_spans"]:
                 biases.append((ia, ib, gain))
             kw = {**kw, "reference_biases": biases}
+        if c.get("ref_key_masks"):
+            existing = list(kw.get("ref_key_masks") or [])
+            existing.extend(c["ref_key_masks"])
+            kw = {**kw, "ref_key_masks": existing}
         c["calls"] += 1
         try:
             return previous(q, k, v, plan, flash=flash, **kw)
@@ -860,6 +864,17 @@ class LFH3LocalMassControl:
                         ),
                     },
                 ),
+                "mask_ref_bg": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Automatically detects border-connected background tokens inside <Picture 1>'s own latent "
+                            "(e.g. white/blue studio backdrops) and excludes them from DiT attention, so <Picture 1> can never "
+                            "paste a rectangular backdrop onto the video while keeping internal object details intact."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -881,6 +896,7 @@ class LFH3LocalMassControl:
         source="",
         pic_boost=0.0,
         adaptive_feedback=True,
+        mask_ref_bg=True,
     ):
         _install_local_mass()
         rng = lambda x: tuple(int(y) for y in x.replace(" ", "").split("-")) if "-" in x else (int(x),) * 2
@@ -934,7 +950,50 @@ class LFH3LocalMassControl:
         video_index = int(tara_marker.get("video_index", 1)) if tara_marker else 1
         step = _StepCounter()
         free_cache = [None, None]
-        fb_state = {"ref_norm": None, "dl_override": None, "override_on": False}
+        fb_state = {"ref_norm": None, "dl_override": None, "override_on": False, "ref_key_masks": None}
+
+        def _compute_ref_image_fg_mask(img_latent, h_i: int, w_i: int) -> torch.Tensor | None:
+            """Border-connected background suppression in <Picture 1> latent space (<0.5 ms).
+            Returns boolean [h_i * w_i] where True = foreground object token to keep.
+            """
+            if not torch.is_tensor(img_latent) or img_latent.ndim != 5 or h_i < 4 or w_i < 4:
+                return None
+            # [1, C, 1, 2*h_i, 2*w_i] -> [C, h_i, w_i]
+            z = F.avg_pool2d(img_latent[0, :, 0].float(), kernel_size=2, stride=2)
+            if z.shape[1] != h_i or z.shape[2] != w_i:
+                z = F.interpolate(z.unsqueeze(0), size=(h_i, w_i), mode="area")[0]
+            zn = F.normalize(z, dim=0, eps=1e-6)  # [C, h_i, w_i]
+            corners = torch.stack([zn[:, 0, 0], zn[:, 0, -1], zn[:, -1, 0], zn[:, -1, -1]], dim=0)  # [4, C]
+            bg_proto = F.normalize(corners.mean(dim=0, keepdim=True), dim=-1, eps=1e-6)[0]  # [C]
+            coherence = float((corners @ bg_proto).mean().item())
+            if coherence < 0.55:
+                return None
+            sim = (zn * bg_proto[:, None, None]).sum(dim=0).cpu()  # [h_i, w_i]
+            cand = (sim >= 0.72).tolist()
+            # Flood-fill from outer border so interior white logos/labels are NEVER dropped
+            bg = [[False] * w_i for _ in range(h_i)]
+            stack = []
+            for y in range(h_i):
+                for x in (0, w_i - 1):
+                    if cand[y][x] and not bg[y][x]:
+                        bg[y][x] = True
+                        stack.append((y, x))
+            for x in range(w_i):
+                for y in (0, h_i - 1):
+                    if cand[y][x] and not bg[y][x]:
+                        bg[y][x] = True
+                        stack.append((y, x))
+            while stack:
+                cy, cx = stack.pop()
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < h_i and 0 <= nx < w_i and cand[ny][nx] and not bg[ny][nx]:
+                        bg[ny][nx] = True
+                        stack.append((ny, nx))
+            bg_t = torch.tensor(bg, dtype=torch.bool).reshape(-1)
+            bg_frac = float(bg_t.float().mean().item())
+            if bg_frac < 0.08 or bg_frac > 0.85:
+                return None
+            return ~bg_t
 
         def _extract_video_tokens(z_tensor):
             if hasattr(z_tensor, "unbind") and not torch.is_tensor(z_tensor):
@@ -953,6 +1012,7 @@ class LFH3LocalMassControl:
                 fb_state["ref_norm"] = None
                 fb_state["dl_override"] = None
                 fb_state["override_on"] = False
+                fb_state["ref_key_masks"] = None
 
             payload = args["c"].get("minimax_payload") or {}
             if adaptive_feedback and auto_scale and w3.ndim == 3 and fb_state["ref_norm"] is None:
@@ -965,36 +1025,54 @@ class LFH3LocalMassControl:
                             break
 
             img_spans = []
-            if float(pic_boost) > 0.0:
-                lay = payload.get("layout")
-                refs = payload.get("refs") or []
-                if lay is not None and refs:
-                    cursor = next((s[1] for s in lay.segments if s[2] == "text"), 0)
-                    for ref in refs:
-                        kind = ref.get("kind")
-                        if kind == "image":
-                            rows = (ref["latent_h"] // 2) * (ref["latent_w"] // 2)
-                            img_spans.append((cursor, cursor + rows))
-                            cursor += rows
-                        elif kind == "audio":
-                            cursor += 2 * ref["ref_audio_t"]
-                        elif kind in ("video", "video_audio"):
-                            cursor += 2 * ref.get("ref_audio_t", 0)
-                            cursor += ref["latent_t"] * (ref["latent_h"] // 2) * (ref["latent_w"] // 2)
+            lay = payload.get("layout")
+            refs = payload.get("refs") or []
+            need_img_spans = float(pic_boost) > 0.0 or (bool(mask_ref_bg) and fb_state["ref_key_masks"] is None)
+            if need_img_spans and lay is not None and refs:
+                cursor = next((s[1] for s in lay.segments if s[2] == "text"), 0)
+                built_rkm = []
+                for ref in refs:
+                    kind = ref.get("kind")
+                    if kind == "image":
+                        h_i, w_i = ref["latent_h"] // 2, ref["latent_w"] // 2
+                        rows = h_i * w_i
+                        img_spans.append((cursor, cursor + rows))
+                        if bool(mask_ref_bg) and fb_state["ref_key_masks"] is None and ref.get("latent") is not None:
+                            fg_m = _compute_ref_image_fg_mask(ref["latent"], h_i, w_i)
+                            if fg_m is not None:
+                                built_rkm.append((cursor, cursor + rows, fg_m))
+                                dropped = int((~fg_m).sum().item())
+                                print(
+                                    f"[TARA-H3 RefBG] <Picture>: suppressed {dropped}/{rows} "
+                                    f"border-connected background tokens ({dropped*100.0/rows:.1f}%)",
+                                    flush=True,
+                                )
+                        cursor += rows
+                    elif kind == "audio":
+                        cursor += 2 * ref["ref_audio_t"]
+                    elif kind in ("video", "video_audio"):
+                        cursor += 2 * ref.get("ref_audio_t", 0)
+                        cursor += ref["latent_t"] * (ref["latent_h"] // 2) * (ref["latent_w"] // 2)
+                if bool(mask_ref_bg) and fb_state["ref_key_masks"] is None:
+                    fb_state["ref_key_masks"] = built_rkm
 
             if fb_state["override_on"] and fb_state["dl_override"] is not None:
                 cur_dl = fb_state["dl_override"]
                 is_on = True
             else:
                 cur_dl = dl_early if n <= lo + 2 else dl_late
-                is_on = lo <= n <= eff_hi and (abs(eff_mass - 1.0) > 1e-3 or float(pic_boost) > 0.0)
+                is_on = (
+                    (lo <= n <= eff_hi and (abs(eff_mass - 1.0) > 1e-3 or float(pic_boost) > 0.0))
+                    or bool(fb_state["ref_key_masks"])
+                )
 
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,
                 "w": w,
-                "delta_log": cur_dl,
-                "pic_boost": float(pic_boost),
+                "delta_log": cur_dl if lo <= n <= eff_hi else 0.0,
+                "pic_boost": float(pic_boost) if lo <= n <= eff_hi else 0.0,
                 "img_spans": img_spans,
+                "ref_key_masks": fb_state["ref_key_masks"] or [],
                 "first_block": int(first_block),
                 "last_block": int(last_block),
                 "block": 0,
