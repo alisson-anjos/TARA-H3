@@ -299,7 +299,7 @@
       "id": 6,
       "type": "TARAH3TemporalAlignment",
       "pos": [
-        1540,
+        1965,
         60
       ],
       "size": [
@@ -916,11 +916,11 @@
       "type": "VHS_LoadVideoFFmpeg",
       "pos": [
         520,
-        60
+        305
       ],
       "size": [
         400,
-        320
+        620
       ],
       "flags": {},
       "order": 4,
@@ -1185,12 +1185,12 @@
       "id": 11,
       "type": "LoadImage",
       "pos": [
-        520,
-        600
+        945,
+        305
       ],
       "size": [
         400,
-        340
+        620
       ],
       "flags": {},
       "order": 5,
@@ -1288,7 +1288,7 @@
       "id": 12,
       "type": "MiniMaxH3ReferenceToVideo",
       "pos": [
-        2060,
+        2485,
         60
       ],
       "size": [
@@ -1643,7 +1643,7 @@
       "id": 13,
       "type": "CFGGuider",
       "pos": [
-        2060,
+        2485,
         865
       ],
       "size": [
@@ -1756,7 +1756,7 @@
       "id": 14,
       "type": "RandomNoise",
       "pos": [
-        2060,
+        2485,
         650
       ],
       "size": [
@@ -1825,7 +1825,7 @@
       "id": 15,
       "type": "KSamplerSelect",
       "pos": [
-        2060,
+        2485,
         770
       ],
       "size": [
@@ -1893,7 +1893,7 @@
       "id": 17,
       "type": "SamplerCustomAdvanced",
       "pos": [
-        2060,
+        2485,
         1000
       ],
       "size": [
@@ -2032,7 +2032,7 @@
       "id": 18,
       "type": "LTXVSeparateAVLatent",
       "pos": [
-        2560,
+        2985,
         60
       ],
       "size": [
@@ -2111,8 +2111,8 @@
       "id": 19,
       "type": "VAEDecode",
       "pos": [
-        2560,
-        165
+        2985,
+        160
       ],
       "size": [
         360,
@@ -2189,8 +2189,8 @@
       "id": 20,
       "type": "CreateVideo",
       "pos": [
-        2560,
-        270
+        2985,
+        260
       ],
       "size": [
         360,
@@ -2359,12 +2359,12 @@
       "id": 21,
       "type": "SaveVideo",
       "pos": [
-        2560,
-        485
+        2985,
+        725
       ],
       "size": [
         360,
-        340
+        560
       ],
       "flags": {},
       "order": 21,
@@ -2495,7 +2495,7 @@
       "id": 30,
       "type": "LFH3SwapRoles",
       "pos": [
-        1020,
+        1445,
         60
       ],
       "size": [
@@ -2548,7 +2548,7 @@
       "id": 42,
       "type": "ManualSigmas",
       "pos": [
-        2060,
+        2485,
         505
       ],
       "size": [
@@ -2616,12 +2616,12 @@
       "id": 49,
       "type": "TARAH3FitVideo",
       "pos": [
-        520,
-        415
+        945,
+        60
       ],
       "size": [
         400,
-        150
+        165
       ],
       "flags": {},
       "order": 11,
@@ -2773,7 +2773,7 @@
       "id": 50,
       "type": "TARAH3ShotIsolation",
       "pos": [
-        1540,
+        1965,
         1160
       ],
       "size": [
@@ -2887,7 +2887,7 @@
       "type": "LFH3VJepa2WhereMap",
       "title": "H3 OWLv2 + V-JEPA 2 Where Map",
       "pos": [
-        1020,
+        1445,
         355
       ],
       "size": [
@@ -2951,7 +2951,7 @@
       "type": "LFH3AutoTimedPrompt",
       "title": "H3 Auto Timed Swap Prompt",
       "pos": [
-        1020,
+        1445,
         620
       ],
       "size": [
@@ -3015,7 +3015,7 @@
       "type": "LFH3LocalMassControl",
       "title": "H3 Local Reference Mass Control",
       "pos": [
-        1540,
+        1965,
         860
       ],
       "size": [
@@ -3073,7 +3073,7 @@
         -295
       ],
       "size": [
-        1460,
+        1885,
         245
       ],
       "flags": {},
@@ -3095,7 +3095,7 @@
       "id": 101,
       "type": "Note",
       "pos": [
-        1520,
+        1945,
         -295
       ],
       "size": [
@@ -3148,11 +3148,11 @@
       "type": "Note",
       "pos": [
         520,
-        975
+        60
       ],
       "size": [
         400,
-        260
+        215
       ],
       "flags": {},
       "order": 103,
@@ -3173,7 +3173,7 @@
       "id": 104,
       "type": "Note",
       "pos": [
-        1020,
+        1445,
         840
       ],
       "size": [
@@ -3199,7 +3199,7 @@
       "id": 105,
       "type": "Note",
       "pos": [
-        2060,
+        2485,
         1150
       ],
       "size": [
@@ -3225,12 +3225,12 @@
       "id": 106,
       "type": "Note",
       "pos": [
-        2560,
-        860
+        2985,
+        470
       ],
       "size": [
         360,
-        320
+        225
       ],
       "flags": {},
       "order": 106,
@@ -3560,11 +3560,11 @@
       "font_size": 22
     },
     {
-      "title": "2. Media Inputs (<Video 1> & <Picture 1>)",
+      "title": "2. Media Inputs (<Video 1> & <Picture 1> \u2014 Vertical-Safe)",
       "bounding": [
         500,
         0,
-        440,
+        865,
         1315
       ],
       "color": "#3f513b",
@@ -3573,7 +3573,7 @@
     {
       "title": "3. Role Parsing & Tracking (Plato's Key + OWLv2 + V-JEPA 2)",
       "bounding": [
-        1000,
+        1425,
         0,
         460,
         1315
@@ -3584,7 +3584,7 @@
     {
       "title": "4. TARA-H3 Alignment & Local Mass Control",
       "bounding": [
-        1520,
+        1945,
         0,
         460,
         1315
@@ -3595,7 +3595,7 @@
     {
       "title": "5. Conditioning & Sampling (6 Steps, CFG 1)",
       "bounding": [
-        2040,
+        2465,
         0,
         440,
         1315
@@ -3604,9 +3604,9 @@
       "font_size": 22
     },
     {
-      "title": "6. Decode & Save Output",
+      "title": "6. Decode & Save Output (Vertical-Safe)",
       "bounding": [
-        2540,
+        2965,
         0,
         400,
         1315

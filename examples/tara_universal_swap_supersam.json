@@ -299,7 +299,7 @@
       "id": 6,
       "type": "TARAH3TemporalAlignment",
       "pos": [
-        1980,
+        2405,
         60
       ],
       "size": [
@@ -916,11 +916,11 @@
       "type": "VHS_LoadVideoFFmpeg",
       "pos": [
         520,
-        60
+        305
       ],
       "size": [
         400,
-        320
+        620
       ],
       "flags": {},
       "order": 4,
@@ -1185,12 +1185,12 @@
       "id": 11,
       "type": "LoadImage",
       "pos": [
-        520,
-        600
+        945,
+        305
       ],
       "size": [
         400,
-        340
+        620
       ],
       "flags": {},
       "order": 5,
@@ -1288,7 +1288,7 @@
       "id": 12,
       "type": "MiniMaxH3ReferenceToVideo",
       "pos": [
-        2500,
+        2925,
         60
       ],
       "size": [
@@ -1643,7 +1643,7 @@
       "id": 13,
       "type": "CFGGuider",
       "pos": [
-        2500,
+        2925,
         865
       ],
       "size": [
@@ -1756,7 +1756,7 @@
       "id": 14,
       "type": "RandomNoise",
       "pos": [
-        2500,
+        2925,
         650
       ],
       "size": [
@@ -1825,7 +1825,7 @@
       "id": 15,
       "type": "KSamplerSelect",
       "pos": [
-        2500,
+        2925,
         770
       ],
       "size": [
@@ -1893,7 +1893,7 @@
       "id": 17,
       "type": "SamplerCustomAdvanced",
       "pos": [
-        2500,
+        2925,
         1000
       ],
       "size": [
@@ -2032,7 +2032,7 @@
       "id": 18,
       "type": "LTXVSeparateAVLatent",
       "pos": [
-        3000,
+        3425,
         60
       ],
       "size": [
@@ -2111,8 +2111,8 @@
       "id": 19,
       "type": "VAEDecode",
       "pos": [
-        3000,
-        165
+        3425,
+        160
       ],
       "size": [
         360,
@@ -2189,8 +2189,8 @@
       "id": 20,
       "type": "CreateVideo",
       "pos": [
-        3000,
-        270
+        3425,
+        260
       ],
       "size": [
         360,
@@ -2359,12 +2359,12 @@
       "id": 21,
       "type": "SaveVideo",
       "pos": [
-        3000,
-        485
+        3425,
+        725
       ],
       "size": [
         360,
-        340
+        560
       ],
       "flags": {},
       "order": 21,
@@ -2495,7 +2495,7 @@
       "id": 30,
       "type": "LFH3SwapRoles",
       "pos": [
-        1020,
+        1445,
         60
       ],
       "size": [
@@ -2548,7 +2548,7 @@
       "id": 42,
       "type": "ManualSigmas",
       "pos": [
-        2500,
+        2925,
         505
       ],
       "size": [
@@ -2616,12 +2616,12 @@
       "id": 49,
       "type": "TARAH3FitVideo",
       "pos": [
-        520,
-        415
+        945,
+        60
       ],
       "size": [
         400,
-        150
+        165
       ],
       "flags": {},
       "order": 11,
@@ -2774,7 +2774,7 @@
       "id": 50,
       "type": "TARAH3ShotIsolation",
       "pos": [
-        1980,
+        2405,
         1160
       ],
       "size": [
@@ -2888,7 +2888,7 @@
       "type": "LFH3MaskToWhereMap",
       "title": "H3 Mask -> TARA_WHERE Bridge",
       "pos": [
-        1470,
+        1895,
         355
       ],
       "size": [
@@ -2947,7 +2947,7 @@
       "type": "LFH3AutoTimedPrompt",
       "title": "H3 Auto Timed Swap Prompt",
       "pos": [
-        1470,
+        1895,
         585
       ],
       "size": [
@@ -3011,7 +3011,7 @@
       "type": "LFH3LocalMassControl",
       "title": "H3 Local Reference Mass Control",
       "pos": [
-        1980,
+        2405,
         860
       ],
       "size": [
@@ -3065,7 +3065,7 @@
       "id": 60,
       "type": "H3SuperSAMUnifiedLoader",
       "pos": [
-        1020,
+        1445,
         355
       ],
       "size": [
@@ -3098,7 +3098,7 @@
       "id": 61,
       "type": "H3SuperSAMSegment",
       "pos": [
-        1020,
+        1445,
         500
       ],
       "size": [
@@ -3170,7 +3170,7 @@
         -295
       ],
       "size": [
-        1900,
+        2325,
         245
       ],
       "flags": {},
@@ -3192,7 +3192,7 @@
       "id": 101,
       "type": "Note",
       "pos": [
-        1960,
+        2385,
         -295
       ],
       "size": [
@@ -3245,11 +3245,11 @@
       "type": "Note",
       "pos": [
         520,
-        975
+        60
       ],
       "size": [
         400,
-        260
+        215
       ],
       "flags": {},
       "order": 103,
@@ -3270,7 +3270,7 @@
       "id": 104,
       "type": "Note",
       "pos": [
-        1020,
+        1445,
         825
       ],
       "size": [
@@ -3296,7 +3296,7 @@
       "id": 105,
       "type": "Note",
       "pos": [
-        1470,
+        1895,
         825
       ],
       "size": [
@@ -3322,7 +3322,7 @@
       "id": 106,
       "type": "Note",
       "pos": [
-        2500,
+        2925,
         1150
       ],
       "size": [
@@ -3348,12 +3348,12 @@
       "id": 107,
       "type": "Note",
       "pos": [
-        3000,
-        860
+        3425,
+        470
       ],
       "size": [
         360,
-        320
+        225
       ],
       "flags": {},
       "order": 107,
@@ -3707,11 +3707,11 @@
       "font_size": 22
     },
     {
-      "title": "2. Media Inputs (<Video 1> & <Picture 1>)",
+      "title": "2. Media Inputs (<Video 1> & <Picture 1> \u2014 Vertical-Safe)",
       "bounding": [
         500,
         0,
-        440,
+        865,
         1315
       ],
       "color": "#3f513b",
@@ -3720,7 +3720,7 @@
     {
       "title": "3. Role Parsing & SuperSAM Tracking (Plato's Key + Molmo3-4B + SAM 3.1)",
       "bounding": [
-        1000,
+        1425,
         0,
         900,
         1315
@@ -3731,7 +3731,7 @@
     {
       "title": "4. TARA-H3 Alignment & Local Mass Control",
       "bounding": [
-        1960,
+        2385,
         0,
         460,
         1315
@@ -3742,7 +3742,7 @@
     {
       "title": "5. Conditioning & Sampling (6 Steps, CFG 1)",
       "bounding": [
-        2480,
+        2905,
         0,
         440,
         1315
@@ -3751,9 +3751,9 @@
       "font_size": 22
     },
     {
-      "title": "6. Decode & Save Output",
+      "title": "6. Decode & Save Output (Vertical-Safe)",
       "bounding": [
-        2980,
+        3405,
         0,
         400,
         1315
