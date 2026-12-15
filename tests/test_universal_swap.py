@@ -65,3 +65,34 @@ def test_mask_to_where_map_and_auto_timed_prompt():
     assert "Extreme macro close-up of <Subject 1>" in prompt
     assert "Keep the original shot unchanged" in prompt
     assert "Never copy the background or setting of <Picture 1>" in prompt
+
+
+def test_universal_swap_nodes_have_descriptions_and_tooltips():
+    from tara_h3.minimax_h3_universal_swap import NODE_CLASS_MAPPINGS
+
+    assert len(NODE_CLASS_MAPPINGS) == 5
+    for name, cls in NODE_CLASS_MAPPINGS.items():
+        assert getattr(cls, "DESCRIPTION", "").strip(), f"{name} missing DESCRIPTION"
+        spec = cls.INPUT_TYPES()
+        for group in ("required", "optional"):
+            for param, cfg in spec.get(group, {}).items():
+                assert len(cfg) >= 2 and isinstance(cfg[1], dict), f"{name}.{param} missing metadata dict"
+                assert cfg[1].get("tooltip", "").strip(), f"{name}.{param} missing tooltip"
+
+
+def test_shot_starts_never_isolates_opening_iframe():
+    import pytest
+
+    pytest.importorskip("numpy")
+    from tara_h3.minimax_h3_where_swap import _shot_starts
+
+    # Frame 0 differs starkly from frames 1..38 (e.g., fade-in or rapid entry),
+    # plus a genuine camera cut at pixel frame 20 (latent 6).
+    imgs = torch.zeros((39, 64, 64, 3), dtype=torch.float32)
+    imgs[0] = 1.0
+    imgs[1:20] = 0.1
+    imgs[20:] = 0.9
+    starts = _shot_starts(imgs, T=12)
+    assert starts[0] == 0
+    assert 1 not in starts, f"Degenerate 0-0 opening shot detected: {starts}"
+    assert len(starts) == 2 and starts[1] >= 2

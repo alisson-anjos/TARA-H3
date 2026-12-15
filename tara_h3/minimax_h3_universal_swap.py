@@ -111,14 +111,61 @@ class LFH3SwapRoles:
     using the Qwen3-VL Swap Roles Plato's Key (auto-downloaded from Alissonerdx/TE-PK-Minimax-H3).
     """
 
+    DESCRIPTION = (
+        "Parses a 1-line swap instruction into (source, replacement) roles in <1 ms on CPU (0 MB VRAM) "
+        "using a single-file Qwen3-VL Plato's Key (auto-downloaded to ComfyUI/models/clip_projections/).\n\n"
+        "Tips:\n"
+        "• If a compound noun gets trimmed (e.g. 'snack bag' -> 'bag') or you get a role error, "
+        "switch mode -> 'manual' and type source & replacement directly."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "instruction": ("STRING", {"multiline": True, "default": "Transform phone into book."}),
-                "mode": (["contextual", "original", "manual"],),
-                "source": ("STRING", {"default": ""}),
-                "replacement": ("STRING", {"default": ""}),
+                "instruction": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": "Transform phone into book.",
+                        "tooltip": (
+                            "1-line swap instruction in English or Portuguese, e.g. 'Transform phone into book.', "
+                            "'Replace the woman with the pink hair woman', or 'Replace green can with a can of soda'. "
+                            "Tip: Keep it short and clear; if a compound phrase is misread, switch mode to 'manual'."
+                        ),
+                    },
+                ),
+                "mode": (
+                    ["contextual", "original", "manual"],
+                    {
+                        "tooltip": (
+                            "'contextual' (default): auto-extracts (source, replacement) with the Qwen3-VL Plato's Key. "
+                            "'manual': uses the source and replacement fields below directly (best for compound phrases "
+                            "like 'man in brown jacket' or 'green can'). "
+                            "'original': passes instruction through untouched without role extraction."
+                        ),
+                    },
+                ),
+                "source": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": (
+                            "Used only when mode = 'manual'. Exact object or person in <Video 1> to track and replace "
+                            "(e.g. 'green can', 'woman', 'snack bag')."
+                        ),
+                    },
+                ),
+                "replacement": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": (
+                            "Used only when mode = 'manual'. What the source should become based on <Picture 1> "
+                            "(e.g. 'a red and blue soda can', 'pink hair woman')."
+                        ),
+                    },
+                ),
             }
         }
 
@@ -162,19 +209,96 @@ class LFH3VJepa2WhereMap:
     and RGB-histogram macro close-up recovery.
     """
 
+    DESCRIPTION = (
+        "100% native ComfyUI open-vocabulary tracker (OWLv2 + V-JEPA 2 layers 10-14, zero transformers dependency). "
+        "Outputs an H3-aligned TARA_WHERE mask where 1 = target to swap and 0 = untouched scene.\n\n"
+        "Tips:\n"
+        "• Plug 'preview' into PreviewImage to verify the green swap mask.\n"
+        "• If tracking misses a turning person or small object: lower owl_threshold (0.18-0.22) or use owlv2-large.\n"
+        "• If tracking leaks onto unrelated objects: raise owl_threshold (0.30-0.40) or sim_threshold (0.62-0.68).\n"
+        "• For complex referring expressions ('the cup on the left'), use SuperSAM + H3 Mask -> Where Map."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "images": ("IMAGE",),
-                "where_prompt": ("STRING", {"forceInput": True}),
-                "owl_threshold": ("FLOAT", {"default": 0.25, "min": 0.10, "max": 0.80, "step": 0.02}),
-                "sim_threshold": ("FLOAT", {"default": 0.56, "min": 0.30, "max": 0.85, "step": 0.02}),
-                "margin": ("INT", {"default": 1, "min": 0, "max": 4}),
+                "images": (
+                    "IMAGE",
+                    {
+                        "tooltip": "Source video frames from TARAH3FitVideo (already resized to H3's 32px grid and 17n+5 length)."
+                    },
+                ),
+                "where_prompt": (
+                    "STRING",
+                    {
+                        "forceInput": True,
+                        "tooltip": "Target object/person name to track (usually wired from H3 Swap Roles 'source').",
+                    },
+                ),
+                "owl_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.25,
+                        "min": 0.10,
+                        "max": 0.80,
+                        "step": 0.02,
+                        "tooltip": (
+                            "OWLv2 detection confidence threshold. Lower (0.16-0.22) if the object is missed on some frames; "
+                            "raise (0.30-0.45) if false positives appear in empty/cutaway shots."
+                        ),
+                    },
+                ),
+                "sim_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.56,
+                        "min": 0.30,
+                        "max": 0.85,
+                        "step": 0.02,
+                        "tooltip": (
+                            "V-JEPA 2 spatio-temporal cosine similarity threshold used to bridge frames where OWLv2 "
+                            "briefly loses sight (e.g. motion blur or back-view). Raise (0.62-0.70) if unrelated shots get bridged; "
+                            "lower (0.48-0.52) if tracking drops mid-shot."
+                        ),
+                    },
+                ),
+                "margin": (
+                    "INT",
+                    {
+                        "default": 1,
+                        "min": 0,
+                        "max": 4,
+                        "tooltip": (
+                            "Spatial dilation in 32px H3 tokens around the detected box. Default 1 gives room for "
+                            "slightly wider replacements (e.g. phone -> book). Set 0 if nearby hands or background get touched; "
+                            "set 2 if the new object is much larger than the original."
+                        ),
+                    },
+                ),
             },
             "optional": {
-                "frame_level": ("BOOLEAN", {"default": False}),
-                "owl_model": (_OWL_MODELS, {"default": _OWL_MODELS[0]}),
+                "frame_level": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": (
+                            "When True, expands every active frame's mask to 100% of the frame (temporal-only mask). "
+                            "Keep False for clean localized swaps; only enable for full-scene restyling on active shots."
+                        ),
+                    },
+                ),
+                "owl_model": (
+                    _OWL_MODELS,
+                    {
+                        "default": _OWL_MODELS[0],
+                        "tooltip": (
+                            "OWLv2 detector variant (auto-downloaded to ComfyUI/models/detection/owlv2/). "
+                            "'large-patch14' (default): strongest on people, back-views, and hard angles. "
+                            "'base-patch16': ~2.5x faster for clear/simple objects."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -258,17 +382,70 @@ class LFH3MaskToWhereMap:
     using H3's exact (1, 4, 4, 4, 4) VAE temporal stride.
     """
 
+    DESCRIPTION = (
+        "Converts any standard ComfyUI MASK (SuperSAM, SAM 3, Molmo, hand-drawn, or inverted background mask) "
+        "into H3's exact (1, 4, 4, 4, 4) VAE latent grid (TARA_WHERE).\n\n"
+        "Tips:\n"
+        "• Keep margin = 0 for tight pixel-accurate SAM boundaries.\n"
+        "• Increase margin to 1 if the replacement object is larger than the original mask.\n"
+        "• Invert the input MASK (InvertMask) to swap the background while keeping the foreground 100% intact."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "mask": ("MASK",),
-                "images": ("IMAGE",),
-                "threshold": ("FLOAT", {"default": 0.20, "min": 0.01, "max": 0.95, "step": 0.05}),
-                "margin": ("INT", {"default": 0, "min": 0, "max": 4}),
+                "mask": (
+                    "MASK",
+                    {
+                        "tooltip": (
+                            "Any ComfyUI MASK (N, H, W), e.g. from SuperSAM, SAM 3, or InvertMask for background swaps."
+                        ),
+                    },
+                ),
+                "images": (
+                    "IMAGE",
+                    {
+                        "tooltip": "Source video frames from TARAH3FitVideo (used to match exact H3 latent grid dimensions and build the preview)."
+                    },
+                ),
+                "threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.20,
+                        "min": 0.01,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Minimum average mask coverage inside each 32x32px H3 token to mark it active. "
+                            "Lower (0.05-0.15) to capture thin edges/handles; raise (0.35-0.50) to keep boundaries stricter."
+                        ),
+                    },
+                ),
+                "margin": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 4,
+                        "tooltip": (
+                            "Extra dilation in 32px H3 tokens around the mask. Keep 0 for pixel-accurate SAM masks; "
+                            "set 1 if the new object needs extra room or edges of the old object still peek through."
+                        ),
+                    },
+                ),
             },
             "optional": {
-                "frame_level": ("BOOLEAN", {"default": False}),
+                "frame_level": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": (
+                            "When True, marks the entire frame active on any frame where the mask is non-empty "
+                            "(useful for scene-level edits on specific time spans)."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -321,15 +498,56 @@ class LFH3AutoTimedPrompt:
     + active/macro intervals from TARA_WHERE into a clean timed MiniMax-H3 edit prompt.
     """
 
+    DESCRIPTION = (
+        "Automatically builds MiniMax-H3's native timed edit prompt (object_swap / character_swap) "
+        "from (source, replacement) and active/inactive/macro spans in TARA_WHERE.\n\n"
+        "Tips:\n"
+        "• Inactive intervals automatically receive 'Keep the original shot unchanged' so cutaways stay intact.\n"
+        "• Make sure num_frames is wired from TARAH3FitVideo 'length' and fps matches your source video."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "where": ("TARA_WHERE",),
-                "source": ("STRING", {"forceInput": True}),
-                "replacement": ("STRING", {"forceInput": True}),
-                "num_frames": ("INT", {"default": 141, "min": 5, "max": 1024}),
-                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0}),
+                "where": (
+                    "TARA_WHERE",
+                    {
+                        "tooltip": "H3-aligned tracking map from OWLv2+V-JEPA2 or Mask->Where Bridge."
+                    },
+                ),
+                "source": (
+                    "STRING",
+                    {
+                        "forceInput": True,
+                        "tooltip": "Source object/person name from H3 Swap Roles (used to pick character_swap vs object_swap)."
+                    },
+                ),
+                "replacement": (
+                    "STRING",
+                    {
+                        "forceInput": True,
+                        "tooltip": "Replacement description from H3 Swap Roles (<Subject 1> from <Picture 1>)."
+                    },
+                ),
+                "num_frames": (
+                    "INT",
+                    {
+                        "default": 141,
+                        "min": 5,
+                        "max": 1024,
+                        "tooltip": "Total fitted video frame count (wire from TARAH3FitVideo 'length' so timestamps stay exact)."
+                    },
+                ),
+                "fps": (
+                    "FLOAT",
+                    {
+                        "default": 24.0,
+                        "min": 1.0,
+                        "max": 120.0,
+                        "tooltip": "Source video frame rate (MiniMax-H3 native rate is 24.0 fps)."
+                    },
+                ),
             }
         }
 
@@ -494,23 +712,142 @@ class LFH3LocalMassControl:
         when auto_scale=True, or strictly manual when auto_scale=False).
     """
 
+    DESCRIPTION = (
+        "Forces localized editing inside TARA_WHERE == 1 while keeping TARA_WHERE == 0 bit-for-bit native H3. "
+        "Works for object/character swaps, virtual try-on, background replacement (with InvertMask), "
+        "video inpainting, and localized VFX.\n\n"
+        "Troubleshooting:\n"
+        "• Original object/logo still visible -> lower inside_mass (0.02-0.05) and set steps = '0-5'.\n"
+        "• Purple/neon color halo on high-contrast product edges -> set structure_guidance = 1.0.\n"
+        "• Close-up face not following eyebrows/mouth -> set auto_scale = False, inside_mass = 0.55-0.65, "
+        "steps = '0-1', structure_guidance = 1.65.\n"
+        "• Reference details (<Picture 1>) too weak inside mask -> raise pic_boost (0.5-2.0)."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "model": ("MODEL",),
-                "where": ("TARA_WHERE",),
-                "inside_mass": ("FLOAT", {"default": 0.15, "min": 0.01, "max": 2.0, "step": 0.05}),
-                "steps": ("STRING", {"default": "0-3"}),
-                "first_block": ("INT", {"default": 0, "min": 0, "max": 49}),
-                "last_block": ("INT", {"default": 49, "min": 0, "max": 49}),
+                "model": (
+                    "MODEL",
+                    {
+                        "tooltip": "Model patched by TARAH3TemporalAlignment."
+                    },
+                ),
+                "where": (
+                    "TARA_WHERE",
+                    {
+                        "tooltip": "H3-aligned binary mask (1 = edit/swap region, 0 = bit-for-bit preserved original video)."
+                    },
+                ),
+                "inside_mass": (
+                    "FLOAT",
+                    {
+                        "default": 0.15,
+                        "min": 0.01,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "tooltip": (
+                            "How strongly tokens inside the mask attend to <Video 1> (1.0 = unchanged, lower = stronger rewrite). "
+                            "Tip: 0.02-0.05 erases stubborn logos/labels or removes objects; 0.50-0.65 preserves facial expressions "
+                            "and body pose while swapping identity. Ignored/adapted when auto_scale = True."
+                        ),
+                    },
+                ),
+                "steps": (
+                    "STRING",
+                    {
+                        "default": "0-3",
+                        "tooltip": (
+                            "Zero-indexed denoising step range (e.g. '0-1', '0-3', '0-5' for 6-step Flex LoRA). "
+                            "Tip: Use '0-5' if original logos/colors bleed back in on late steps; use '0-1' for faces/people "
+                            "so late steps lock fine motion and expressions."
+                        ),
+                    },
+                ),
+                "first_block": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 49,
+                        "tooltip": "First DiT transformer block (0..49) where local mass control applies. Keep 0 for full control."
+                    },
+                ),
+                "last_block": (
+                    "INT",
+                    {
+                        "default": 49,
+                        "min": 0,
+                        "max": 49,
+                        "tooltip": "Last DiT transformer block (0..49) where local mass control applies. Keep 49 for full control."
+                    },
+                ),
             },
             "optional": {
-                "auto_scale": ("BOOLEAN", {"default": True}),
-                "structure_guidance": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 3.0, "step": 0.05}),
-                "sg_sigma_min": ("FLOAT", {"default": 0.30, "min": 0.0, "max": 1.0, "step": 0.05}),
-                "source": ("STRING", {"forceInput": True}),
-                "pic_boost": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.25}),
+                "auto_scale": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Automatically adapts inside_mass, steps, and structure_guidance from mask area and subject type: "
+                            "small/medium objects & macro shots -> 0.02 across steps 0-5; "
+                            "large subjects -> 0.55-0.65 on steps 0-1 (plus auto structure_guidance 1.65 for people/faces only). "
+                            "Set False to control inside_mass, steps, and structure_guidance manually."
+                        ),
+                    },
+                ),
+                "structure_guidance": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 1.0,
+                        "max": 3.0,
+                        "step": 0.05,
+                        "tooltip": (
+                            "CFG-style guidance reinforcing <Video 1> geometry/motion (1.0 = off). "
+                            "Tip: 1.50-1.75 locks eyebrows, mouth micro-expressions, and hands on close-up portraits. "
+                            "Keep at 1.0 for high-contrast products/cans/logos to avoid purple/neon edge halos."
+                        ),
+                    },
+                ),
+                "sg_sigma_min": (
+                    "FLOAT",
+                    {
+                        "default": 0.30,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Minimum noise sigma where structure_guidance is active (0.30 = early structure steps only). "
+                            "Raise (0.45-0.60) if structure guidance causes over-saturation on late steps."
+                        ),
+                    },
+                ),
+                "source": (
+                    "STRING",
+                    {
+                        "forceInput": True,
+                        "tooltip": (
+                            "Source subject name from H3 Swap Roles. Used by auto_scale to distinguish people/faces "
+                            "(which benefit from auto structure_guidance) from products/objects."
+                        ),
+                    },
+                ),
+                "pic_boost": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 6.0,
+                        "step": 0.25,
+                        "tooltip": (
+                            "Extra positive attention bias toward <Picture 1> ONLY inside where == 1 (0.0 = native). "
+                            "Tip: Raise to 0.5-2.0 if the replacement looks too generic and isn't pulling enough detail "
+                            "from <Picture 1>; lower if <Picture 1>'s lighting/backdrop leaks inside the mask."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -561,7 +898,7 @@ class LFH3LocalMassControl:
             eff_mass = round(eff_mass + t_cov * (0.65 - eff_mass), 3)
             if cov >= 0.45:
                 eff_hi = min(hi, lo + 1)
-        if auto_scale and is_large_hero and cov >= 0.45 and eff_sg <= 1.001:
+        if auto_scale and is_person and cov >= 0.45 and eff_sg <= 1.001:
             eff_sg = 1.65
 
         w = where.flatten().float()

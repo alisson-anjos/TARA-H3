@@ -193,7 +193,14 @@ def _shot_starts(images, T):
     thr = max(20.0, float(np.median(d)) * 3)
     nb = lambda i: max(d[i - 1] if i > 0 else 0, d[i + 1] if i + 1 < len(d) else 0)
     cuts = [i + 1 for i in range(len(d)) if d[i] > thr and d[i] > 2 * nb(i)]
-    return sorted({0} | {_latent_of(c) for c in cuts if _latent_of(c) < T})
+    # Require at least 2 latent frames per shot so an opening I-frame (0-0) or
+    # single-latent transition is never isolated from its scene context.
+    raw_starts = sorted({_latent_of(c) for c in cuts if 2 <= _latent_of(c) < T})
+    starts = [0]
+    for s in raw_starts:
+        if s - starts[-1] >= 2 and T - s >= 2:
+            starts.append(s)
+    return starts
 
 
 _TOKENIZER = []
@@ -419,12 +426,32 @@ class TARAH3ShotIsolation:
     """Camera cuts found in the reference video (sharp local peaks of the frame difference) become shots: each generated
     frame reads the generated video only inside its own shot (others at weight `cross`). Without it, H3 can turn a later
     shot into the picture itself (its backdrop and pose)."""
+
+    DESCRIPTION = (
+        "Detects camera cuts in <Video 1> and isolates self-attention per shot so later scenes do not bleed into each other.\n\n"
+        "Tips:\n"
+        "• Multi-scene commercials with hard cuts: keep cross = 0.30 (default).\n"
+        "• Continuous single-shot videos or if early frames leak <Picture 1>'s background: set cross = 1.0 (off)."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
-            "model": ("MODEL",),
-            "images": ("IMAGE", {"tooltip": "The reference video frames (after Fit Video)."}),
-            "cross": ("FLOAT", {"default": 0.3, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Weight of the other shots: 0 = fully separate, 1 = off."}),
+            "model": ("MODEL", {"tooltip": "Model patched by TARAH3TemporalAlignment (and optionally LFH3LocalMassControl)."}),
+            "images": ("IMAGE", {"tooltip": "The reference video frames (after TARAH3FitVideo)."}),
+            "cross": (
+                "FLOAT",
+                {
+                    "default": 0.3,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.05,
+                    "tooltip": (
+                        "Cross-shot attention weight: 0.0 = fully isolated shots, 0.30 = default for multi-scene videos, "
+                        "1.0 = off. Tip: Set 1.0 on single-shot videos or if the first frames copy <Picture 1>'s backdrop."
+                    ),
+                },
+            ),
         }}
     RETURN_TYPES = ("MODEL", "STRING")
     RETURN_NAMES = ("model", "shots")
