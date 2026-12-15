@@ -674,6 +674,7 @@ def _install_local_mass():
                 f"LocalMass where has {w.numel()} tokens, expected {plan.target_stop - plan.target_start}"
             )
         old_ml = getattr(plan, "mass_log", 0.0)
+        old_preserve = getattr(plan, "preserve_mass", False)
         base_ml = float(old_ml) if not torch.is_tensor(old_ml) else old_ml.to(k.device, torch.float32)
         dl = c["delta_log"]
         if torch.is_tensor(dl):
@@ -684,6 +685,7 @@ def _install_local_mass():
             torch.as_tensor(base_ml, device=k.device, dtype=torch.float32),
         )
         plan.mass_log = local_ml
+        plan.preserve_mass = True
         if c.get("pic_boost", 0.0) > 0.0 and c.get("img_spans"):
             gain = torch.where(
                 w >= 0.5,
@@ -703,6 +705,7 @@ def _install_local_mass():
             return previous(q, k, v, plan, flash=flash, **kw)
         finally:
             plan.mass_log = old_ml
+            plan.preserve_mass = old_preserve
 
     fast.attention = attention
     fast._lf_local_mass = True
