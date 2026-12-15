@@ -10,18 +10,21 @@ Provide a source video (`<Video 1>`), a reference image (`<Picture 1>`), and a *
 
 ```mermaid
 flowchart LR
-    A["1-Line Instruction<br/>e.g. 'Replace phone with book.'"] --> B["LFH3SwapRoles<br/>Qwen3-VL Plato's Key<br/>(&lt;1 ms CPU)"]
-    B -->|source| C1["Option A (Fast):<br/>LFH3VJepa2WhereMap<br/>OWLv2 + V-JEPA 2 L10-14"]
+    A["1-Line Instruction<br/>e.g. 'Replace green can with orange can.'"] --> B["LFH3SwapRoles<br/>Qwen3-VL Plato's Key<br/>(&lt;1 ms CPU)"]
+    B -->|source| C1["Option A (Fast):<br/>LFH3VJepa2WhereMap<br/>OWLv2 + V-JEPA 2 L10-14<br/>+ Zero-SAM Silhouette"]
     B -->|source| C2["Option B (Pixel-Perfect):<br/>SuperSAM / SAM 3<br/>-> LFH3MaskToWhereMap"]
     V["Source Video<br/>(TARAH3FitVideo)"] --> C1
     V --> C2
     C1 -->|TARA_WHERE| D["LFH3AutoTimedPrompt<br/>Timed H3 Edit Prompt"]
     C2 -->|TARA_WHERE| D
-    C1 -->|TARA_WHERE| E["LFH3LocalMassControl<br/>Per-Token mass_log +<br/>Auto Structure Guidance"]
+    C1 -->|TARA_WHERE| E["LFH3LocalMassControl<br/>Per-Token mass_log +<br/>Optional RefBG Suppression"]
     C2 -->|TARA_WHERE| E
     B -->|source| E
-    D --> F["MiniMaxH3ReferenceToVideo<br/>+ TARA-H3 (CFG 1, 6 steps)"]
-    E --> F
+    D --> F["MiniMaxH3ReferenceToVideo"]
+    E --> G["TARAH3JEPAGuider<br/>(TAEH3 + V-JEPA 2 Analysis-Only<br/>~40 ms/step Closed-Loop)"]
+    F --> G
+    G -->|per-frame mass feedback| E
+    G --> H["SamplerCustomAdvanced<br/>(6 steps, CFG 1, lcm)"]
 ```
 
 ---
@@ -113,18 +116,17 @@ Converts `(source, replacement)` + active/inactive/macro spans from `TARA_WHERE`
 Instead of blurring K/V, suppressing `<Picture 1>` globally, or blending latents (which cause double-exposure ghosts and color drift), `LFH3LocalMassControl` applies a **1D per-token `plan.mass_log`** inside `minimax_h3_temporal_fast.py`:
 
 - **Outside `where == 0`:** `mass_log = 0.0` — **bit-for-bit identical** to native MiniMax-H3 + TARA-H3 (background, lighting, hands, splashes, text, and cutaway shots stay completely untouched).
-- **Automatic `<Picture 1>` Background Token Suppression (`mask_ref_bg = True`, default):** detects border-connected background tokens inside `<Picture 1>`'s own latent via flood-fill and excludes them directly from DiT attention (`ref_key_masks`) so studio/white/garage backdrops in `<Picture 1>` never paste onto the video while internal object details remain intact.
+- **Optional `<Picture 1>` Background Token Suppression (`mask_ref_bg = False`, default):** When enabled (`True`), detects border-connected studio backdrop tokens inside `<Picture 1>`'s own latent via flood-fill and excludes them directly from DiT attention (`ref_key_masks`). Great for isolated products/cans on a solid studio backdrop (eliminates rectangular backdrop paste on frame 0); keep `False` for portraits wearing white/light clothes on a white background so clothes are never clipped.
 - **Inside `where == 1` (`auto_scale = True`, default):**
   - **Small/medium objects (`cov < 45%`) & macro product commercials:** `eff_mass = 0.02` across `steps = 0-5` so high-contrast printed labels/logos never reappear on late steps.
   - **Large hero subjects & close-up faces (`is_person` or `cov >= 45%`, non-macro):** smoothly ramps `eff_mass` to `0.55–0.65` on `steps = 0-1` and automatically enables **TARA Structure Guidance (`w = 1.65` at `sigma >= 0.30`)** for people/faces only — locking eyebrows, eye gaze, mouth micro-expressions, hands, and original scene background without color halos on high-contrast products.
 - **Beyond swaps:** Because `LFH3LocalMassControl` accepts any `TARA_WHERE` (from OWLv2+V-JEPA 2 or any ComfyUI `MASK`), it also works for **virtual try-on / clothes**, **background replacement** (`InvertMask` → `LFH3MaskToWhereMap`), **video object removal / inpainting**, and **localized VFX / re-texturing**.
 - **Manual override:** Set `auto_scale = False` to control `inside_mass`, `steps`, `structure_guidance`, `sg_sigma_min`, and `pic_boost` directly.
 
-### `TARAH3JEPAGuider` (Real-Time Inference-Time JEPA Guidance via TAEH3 + V-JEPA 2)
+### `TARAH3JEPAGuider` (Real-Time Analysis-Only JEPA Guider via TAEH3 + V-JEPA 2)
 Drop-in replacement for `CFGGuider` on `SamplerCustomAdvanced`:
-- **How it works:** On every active denoising step (`steps = "0-4"`), decodes `x0_pred` on CUDA via **`TAEH3`** (`~2–4 ms`), extracts spatially centered **V-JEPA 2 (layers 10–14)** features (`~75 ms` fwd+bwd), and applies a norm-stabilized gradient step (`guidance_scale = 0.03`) matching **temporal dynamics** (`d_t h_pred` vs `d_t h_ref`) inside `where == 1` and anchoring the scene outside `where == 0` — locking motion and expressions without RGB CFG halos.
+- **How it works (Analysis-Only Closed-Loop, `~40 ms/step`, `no_grad`):** After each denoising step, unpacks the predicted video latent `x0_pred`, decodes 16 evenly spaced frames on CUDA via **`TAEH3`** (`~3 ms`), and runs **V-JEPA 2 (layers 10–14)** (`~35 ms`, `no_grad`) purely to **analyze** the emerging video — **never injecting approximate autoencoder gradients into `x0_pred`** (zero color shift, zero skin desaturation, zero noise). If any active frame inside `TARA_WHERE` still clings closely to the original object (`jepa_in_t > stick_threshold`), it signals `LFH3LocalMassControl` to lower that frame's `mass_log` to `erase_mass` (`0.02`) on the next step.
 - **TAEH3 Model (auto-downloaded or manual):** [`Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors`](https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors) → `ComfyUI/models/vae_approx/taeh3.safetensors`.
-- **Full-video motion transfer:** Leave `where` disconnected to guide motion/dynamics across the entire video.
 
 ---
 
@@ -175,6 +177,26 @@ Because `mass_log` operates solely on the exact log-sum-exp normalizer of `<Vide
 - **No K/V blurring or projection corruption.**
 - **No negative `<Picture 1>` bias outside the object** (zero color shift on shirts/sunglasses/sky).
 - **No denoised-space latent blending** (zero double-exposure transparency).
+
+### Internal Flow of `TARAH3JEPAGuider` (Analysis-Only Closed-Loop)
+
+```mermaid
+flowchart TD
+    S["Step n: SamplerCustomAdvanced calls<br/>TARAH3JEPAGuider.predict_noise(x, sigma)"] --> P["1. Clean Native DiT Step<br/>denoised = super().predict_noise(...)<br/>(x0_pred is NEVER perturbed!)"]
+    P --> U["2. Unpack FLOW_AV Latent<br/>vid = unpack_latents(denoised, latent_shapes)[0]<br/>(audio latent stays untouched)"]
+    U --> T["3. Fast CUDA Analysis Decode (no_grad)<br/>TAEH3 decodes 16 evenly spaced latents (~3 ms)"]
+    T --> J["4. V-JEPA 2 L10-14 Features (no_grad)<br/>Spatially centered h_pred [8, 16, 16, 1024] (~35 ms)"]
+    J --> M["5. Per-Tubelet Comparison vs &lt;Video 1&gt;<br/>jepa_in_t = cos(h_pred, h_ref) inside TARA_WHERE<br/>stuck_t = (jepa_in_t &gt; stick_threshold)"]
+    M -->|"stuck_t has frames"| FB["6a. Update JEPA_CLOSED_LOOP_STATE<br/>dl_per_token[stuck_t] = log(erase_mass)<br/>LFH3LocalMassControl applies it on step n+1"]
+    M -->|"No stuck frames"| OK["6b. Keep Base Schedule<br/>(zero overhead, native smoothness)"]
+    FB --> RET["Return unmodified denoised (x0_pred)<br/>to SamplerCustomAdvanced"]
+    OK --> RET
+```
+
+**Why Analysis-Only (`no_grad`) instead of backpropagating through TAEH3 into `x0_pred`?**
+1. **Zero adversarial color shift:** Backpropagating a frozen ViT loss directly into `x0_pred` (even through an exact VAE, and especially through a tiny autoencoder like `TAEH3`) finds high-frequency/color shortcuts that desaturate human skin and oversaturate hair. Keeping `TAEH3 + V-JEPA 2` strictly in `torch.no_grad()` and steering only the clean DiT attention normalizer (`mass_log`) guarantees 100% pure native image quality.
+2. **2× faster & half the VRAM (`~40 ms/step`):** No autograd graph is stored across TAEH3 or V-JEPA 2 blocks.
+3. **Zero temporal flicker:** Because `x0_pred` is never partially edited on a subset of frames, all 42 latent frames remain temporally coherent.
 
 ---
 

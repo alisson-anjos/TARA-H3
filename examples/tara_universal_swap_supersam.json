@@ -3126,11 +3126,11 @@
       "type": "Note",
       "pos": [
         0,
-        -315
+        -335
       ],
       "size": [
         2325,
-        265
+        285
       ],
       "flags": {},
       "order": 100,
@@ -3152,11 +3152,11 @@
       "type": "Note",
       "pos": [
         2385,
-        -315
+        -335
       ],
       "size": [
         1420,
-        265
+        285
       ],
       "flags": {},
       "order": 101,
@@ -3168,7 +3168,7 @@
         "text": ""
       },
       "widgets_values": [
-        "\u2022 SPEED TIP (SuperSAM Segment): Set molmo_every_n_frames = 15..30 with temporal_tracking = True.\n  Molmo3-4B will only run on keyframes while SAM 3.1 tracks every intermediate frame at full speed.\n  (Never set molmo_every_n_frames = 0; minimum valid value is 1.)\n\n\u2022 SINGLE-SHOT VS MULTI-SHOT VIDEOS:\n  'TARA-H3 Shot Isolation' is set to cross = 1.0 here to prevent false shot splits on continuous single-shot videos.\n  For multi-scene commercials with hard cuts, lower cross to 0.30.\n\n\u2022 AUTO MASS & EXPRESSION LOCK: 'H3 Local Reference Mass Control' (auto_scale = True) automatically adapts between small objects (0.02, steps 0-5) and large hero subjects/characters (0.55..0.65, steps 0-1 + Structure Guidance 1.65)."
+        "\u2022 SPEED TIP (SuperSAM Segment): Set molmo_every_n_frames = 15..30 with temporal_tracking = True.\n  Molmo3-4B will only run on keyframes while SAM 3.1 tracks every intermediate frame at full speed.\n  (Never set molmo_every_n_frames = 0; minimum valid value is 1.)\n\n\u2022 SINGLE-SHOT VS MULTI-SHOT VIDEOS:\n  'TARA-H3 Shot Isolation' is set to cross = 1.0 here to prevent false shot splits on continuous single-shot videos.\n  For multi-scene commercials with hard cuts, lower cross to 0.30.\n\n\u2022 AUTO MASS & EXPRESSION LOCK: 'H3 Local Reference Mass Control' (auto_scale = True) automatically adapts between small objects (0.02, steps 0-5) and large hero subjects/characters (0.55..0.65, steps 0-1 + Structure Guidance 1.65).\n\n\u2022 STUDIO BACKDROP LEAKING FROM <Picture 1> (products/cans): Enable mask_ref_bg = True on LFH3LocalMassControl (keep False for portraits wearing white clothes on a white backdrop)."
       ],
       "color": "#3a2c1e",
       "bgcolor": "#2a2016"
@@ -3293,12 +3293,12 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Sampling Notes (6 Steps, CFG 1)",
+      "title": "JEPA Guider (Analysis-Only Closed-Loop)",
       "properties": {
         "text": ""
       },
       "widgets_values": [
-        "\u2022 TARA H3 JEPA Guider (~80 ms/step) uses TAEH3 + V-JEPA 2 (L10-14) to guide motion & dynamics during sampling.\n\u2022 Auto-downloads taeh3.safetensors from Kijai/MiniMax-H3-TAE into ComfyUI/models/vae_approx/.\n\u2022 Manual link: huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors"
+        "\u2022 TARA H3 JEPA Guider (~40 ms/step, no_grad) analyzes x0_pred via TAEH3 + V-JEPA 2 (L10-14) WITHOUT perturbing pixels.\n\u2022 If any frame still clings to the old object (jepa_in > stick_threshold), it tells LFH3LocalMassControl to lower that frame's mass to erase_mass on the next step.\n\u2022 Auto-downloads taeh3.safetensors -> ComfyUI/models/vae_approx/ (Kijai/MiniMax-H3-TAE)."
       ],
       "color": "#2b4c5e",
       "bgcolor": "#1e3542"

@@ -3029,11 +3029,11 @@
       "type": "Note",
       "pos": [
         0,
-        -315
+        -335
       ],
       "size": [
         1885,
-        265
+        285
       ],
       "flags": {},
       "order": 100,
@@ -3055,11 +3055,11 @@
       "type": "Note",
       "pos": [
         1945,
-        -315
+        -335
       ],
       "size": [
         1420,
-        265
+        285
       ],
       "flags": {},
       "order": 101,
@@ -3071,7 +3071,7 @@
         "text": ""
       },
       "widgets_values": [
-        "\u2022 COMPOUND NOUNS (e.g. 'snack bag', 'man in brown jacket'):\n  If H3 Swap Roles trims a compound source noun, switch mode -> 'manual' and type source & replacement directly.\n\n\u2022 FIRST FRAMES LEAK <Picture 1> BACKGROUND (single-shot clips):\n  Set 'TARA-H3 Shot Isolation' (Group 4) cross = 1.0 to avoid false shot splits on single-shot clips.\n\n\u2022 CUSTOMIZING SWAP STRENGTH / FACIAL EXPRESSION LOCK:\n  In 'H3 Local Reference Mass Control' (Group 4), auto_scale = True automatically picks:\n  - Small/medium objects & macro commercials: eff_mass = 0.02 across steps 0-5 (erases stubborn logos)\n  - People / close-up faces (cov >= 45%): eff_mass = 0.55..0.65 (steps 0-1) + Structure Guidance 1.65\n  Set auto_scale = False if you want to dial inside_mass, steps, or structure_guidance manually."
+        "\u2022 COMPOUND NOUNS (e.g. 'snack bag', 'man in brown jacket'):\n  If H3 Swap Roles trims a compound source noun, switch mode -> 'manual' and type source & replacement directly.\n\n\u2022 FIRST FRAMES LEAK <Picture 1> BACKGROUND (single-shot clips):\n  Set 'TARA-H3 Shot Isolation' (Group 4) cross = 1.0 to avoid false shot splits on single-shot clips.\n\n\u2022 CUSTOMIZING SWAP STRENGTH / FACIAL EXPRESSION LOCK:\n  In 'H3 Local Reference Mass Control' (Group 4), auto_scale = True automatically picks:\n  - Small/medium objects & macro commercials: eff_mass = 0.02 across steps 0-5 (erases stubborn logos)\n  - People / close-up faces (cov >= 45%): eff_mass = 0.55..0.65 (steps 0-1) + Structure Guidance 1.65\n  Set auto_scale = False if you want to dial inside_mass, steps, or structure_guidance manually.\n\n\u2022 STUDIO BACKDROP LEAKING FROM <Picture 1> (products/cans): Enable mask_ref_bg = True on LFH3LocalMassControl (keep False for portraits wearing white clothes on a white backdrop)."
       ],
       "color": "#3a2c1e",
       "bgcolor": "#2a2016"
@@ -3170,12 +3170,12 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Sampling Notes (6 Steps, CFG 1)",
+      "title": "JEPA Guider (Analysis-Only Closed-Loop)",
       "properties": {
         "text": ""
       },
       "widgets_values": [
-        "\u2022 TARA H3 JEPA Guider (~80 ms/step) uses TAEH3 + V-JEPA 2 (L10-14) to guide motion & dynamics during sampling.\n\u2022 Auto-downloads taeh3.safetensors from Kijai/MiniMax-H3-TAE into ComfyUI/models/vae_approx/.\n\u2022 Manual link: huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors"
+        "\u2022 TARA H3 JEPA Guider (~40 ms/step, no_grad) analyzes x0_pred via TAEH3 + V-JEPA 2 (L10-14) WITHOUT perturbing pixels.\n\u2022 If any frame still clings to the old object (jepa_in > stick_threshold), it tells LFH3LocalMassControl to lower that frame's mass to erase_mass on the next step.\n\u2022 Auto-downloads taeh3.safetensors -> ComfyUI/models/vae_approx/ (Kijai/MiniMax-H3-TAE)."
       ],
       "color": "#2b4c5e",
       "bgcolor": "#1e3542"
