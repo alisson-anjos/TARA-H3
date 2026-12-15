@@ -405,12 +405,20 @@ def fuse_owlv2_vjepa2_where_map(
 
                 if bg_vecs:
                     bg_proto = F.normalize(torch.cat(bg_vecs, dim=0).mean(dim=0), dim=-1)
-                    fg_proto = F.normalize(feat_t[cy0:cy1, cx0:cx1].reshape(-1, feat_t.shape[-1]).mean(dim=0), dim=-1)
+                    core_feats = feat_t[cy0:cy1, cx0:cx1].reshape(-1, feat_t.shape[-1])
+                    fg_proto = F.normalize(core_feats.mean(dim=0), dim=-1)
                     fg_sim = (feat_t * fg_proto.view(1, 1, -1)).sum(dim=-1)
                     bg_sim = (feat_t * bg_proto.view(1, 1, -1)).sum(dim=-1)
-                    refined = box_m & (fg_sim >= bg_sim - 0.02)
-                    min_keep = max(4, int(0.30 * float(box_m.sum().item())))
-                    m = refined if int(refined.sum().item()) >= min_keep else box_m
+                    # Only carve silhouette when foreground core clearly separates from outer ring
+                    # (prevents eroding dark objects on dark backgrounds like black snack bags).
+                    core_sep = float((fg_sim[cy0:cy1, cx0:cx1] - bg_sim[cy0:cy1, cx0:cx1]).mean().item())
+                    if core_sep >= 0.15:
+                        refined = box_m & (fg_sim >= bg_sim - 0.02)
+                        min_keep = max(4, int(0.30 * float(box_m.sum().item())))
+                        m = refined if int(refined.sum().item()) >= min_keep else box_m
+                    else:
+                        is_large = box_cov >= 0.50
+                        m = box_m
                 else:
                     m = box_m
             else:
