@@ -528,6 +528,8 @@ def refine_occlusions_with_predictor(
     if n_act == 0 or n_act == T or len(pil_frames) < 4:
         return where, 0
 
+    from . import h3_native_vision as _NV
+
     dev, dtype = _NV.get_compute_device_and_dtype(device)
     enc, enc_ln, pred = _NV.load_native_vjepa2_with_predictor(model_id, device=dev, dtype=dtype)
     try:
