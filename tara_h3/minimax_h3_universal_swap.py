@@ -1,0 +1,650 @@
+"""Universal training-free video object & character swap nodes for TARA-H3.
+
+Provides five composable ComfyUI nodes backed by:
+  - Qwen3-VL Swap Roles Plato's Key (Alissonerdx/TE-PK-Minimax-H3, auto-downloaded)
+  - Open-vocabulary OWLv2 + V-JEPA 2 (layers 10-14) spatio-temporal tracking
+  - Optional pixel-accurate MASK bridge for SuperSAM (Molmo3-4B + SAM 3.1) / SAM 3
+  - Automatic timed prompt formatting (LFH3AutoTimedPrompt)
+  - Exact per-token TARA reference mass & automatic structure guidance (LFH3LocalMassControl)
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+import hashlib
+import math
+from pathlib import Path
+import sys
+
+import torch
+import torch.nn.functional as F
+
+from . import h3_swap_roles as _ROLES
+from . import h3_vjepa2_where as _WHERE
+
+PLATOS_KEY_REPO_ID = "Alissonerdx/TE-PK-Minimax-H3"
+PLATOS_KEY_FILE = "qwen3vl/h3_swap_roles_qwen3vl_pk.safetensors"
+PLATOS_KEY_TOKENIZER_FILE = "qwen3vl/tokenizer.json"
+
+_VJEPA_CACHE: dict[str, torch.Tensor] = {}
+_OWL_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+_OWL_MODELS = [
+    "google/owlv2-large-patch14-ensemble",
+    "google/owlv2-base-patch16-ensemble",
+]
+
+
+def _default_platos_key_dir() -> Path:
+    try:
+        import folder_paths  # type: ignore
+
+        base = Path(folder_paths.models_dir) / "platos_keys" / "qwen3vl"
+    except Exception:
+        base = Path.home() / ".cache" / "tara_h3" / "platos_keys" / "qwen3vl"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _ensure_platos_key_files(repo_id: str = PLATOS_KEY_REPO_ID) -> tuple[Path, Path]:
+    """Return local (safetensors_path, tokenizer_path), downloading from HuggingFace if missing."""
+    local_dir = _default_platos_key_dir()
+    pk_path = local_dir / "h3_swap_roles_qwen3vl_pk.safetensors"
+    tok_path = local_dir / "tokenizer.json"
+
+    if not pk_path.is_file() or not tok_path.is_file():
+        from huggingface_hub import hf_hub_download
+
+        if not pk_path.is_file():
+            print(f"[TARA-H3] Downloading Qwen3-VL Swap Roles Plato's Key from {repo_id}...", flush=True)
+            dl_pk = Path(hf_hub_download(repo_id=repo_id, filename=PLATOS_KEY_FILE))
+            pk_path.write_bytes(dl_pk.read_bytes())
+        if not tok_path.is_file():
+            print(f"[TARA-H3] Downloading Qwen3-VL tokenizer.json from {repo_id}...", flush=True)
+            dl_tok = Path(hf_hub_download(repo_id=repo_id, filename=PLATOS_KEY_TOKENIZER_FILE))
+            tok_path.write_bytes(dl_tok.read_bytes())
+    return pk_path, tok_path
+
+
+@lru_cache(maxsize=1)
+def _load_swap_roles_model():
+    from safetensors import safe_open
+    from tokenizers import Tokenizer
+
+    pk_path, tok_path = _ensure_platos_key_files()
+    with safe_open(str(pk_path), framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        if meta.get("format") != _ROLES.FORMAT:
+            raise ValueError(f"Incompatible Plato's Key format: {meta.get('format')!r}")
+        expected_sha = meta.get("tokenizer_sha256", "")
+        actual_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
+        if expected_sha and expected_sha != actual_sha:
+            raise ValueError(
+                f"Qwen3-VL tokenizer SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+            )
+        key = {k: f.get_tensor(k) for k in f.keys()}
+    return Tokenizer.from_file(str(tok_path)), key
+
+
+class LFH3SwapRoles:
+    """Extracts (source, replacement) roles from a 1-line swap instruction in <1 ms on CPU
+    using the Qwen3-VL Swap Roles Plato's Key (auto-downloaded from Alissonerdx/TE-PK-Minimax-H3).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "instruction": ("STRING", {"multiline": True, "default": "Transform phone into book."}),
+                "mode": (["contextual", "original", "manual"],),
+                "source": ("STRING", {"default": ""}),
+                "replacement": ("STRING", {"default": ""}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("prompt", "source", "replacement")
+    FUNCTION = "process"
+    CATEGORY = "TARA-H3/Universal Swap"
+
+    def process(self, instruction, mode, source, replacement):
+        if mode == "original":
+            return (instruction, "", "")
+        if mode == "contextual":
+            source, replacement = _ROLES.infer(instruction, *_load_swap_roles_model())
+        if not source.strip() or not replacement.strip() or source.strip() == replacement.strip():
+            raise ValueError("Check the two roles in manual mode (source and replacement must be non-empty and differ).")
+        prompt = _ROLES.instruction(source.strip(), replacement.strip())
+        print(f"[TARA-H3 SwapRoles] {source!r} -> {replacement!r}", flush=True)
+        return (prompt, source, replacement)
+
+
+def _video_key(images: torch.Tensor, tag: str) -> str:
+    h = hashlib.sha256()
+    h.update(tag.encode("utf-8"))
+    h.update(str(tuple(images.shape)).encode("utf-8"))
+    step = max(1, len(images) // 16)
+    h.update(images[::step, ::16, ::16, :3].detach().cpu().numpy().tobytes())
+    return h.hexdigest()[:24]
+
+
+def _preview(where: torch.Tensor, images: torch.Tensor) -> torch.Tensor:
+    T = int(where.shape[0])
+    idx = [_WHERE.latent_to_pixel_frame(t, len(images)) for t in range(T)]
+    fr = images[idx][..., :3].detach().cpu().float()
+    m = F.interpolate(where[:, None], size=fr.shape[1:3], mode="nearest")[:, 0, ..., None]
+    return (fr * (0.22 + 0.78 * m) + torch.tensor([0.0, 0.35, 0.12]) * m * 0.5).clamp(0.0, 1.0)
+
+
+class LFH3VJepa2WhereMap:
+    """Builds an H3-aligned TARA_WHERE map (T, H//32, W//32) using open-vocabulary OWLv2
+    + V-JEPA 2 (layers 10-14) with shot-aware hysteresis, portrait silhouette refinement,
+    and RGB-histogram macro close-up recovery.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "where_prompt": ("STRING", {"forceInput": True}),
+                "owl_threshold": ("FLOAT", {"default": 0.25, "min": 0.10, "max": 0.80, "step": 0.02}),
+                "sim_threshold": ("FLOAT", {"default": 0.56, "min": 0.30, "max": 0.85, "step": 0.02}),
+                "margin": ("INT", {"default": 1, "min": 0, "max": 4}),
+            },
+            "optional": {
+                "frame_level": ("BOOLEAN", {"default": False}),
+                "owl_model": (_OWL_MODELS, {"default": _OWL_MODELS[0]}),
+            },
+        }
+
+    RETURN_TYPES = ("TARA_WHERE", "IMAGE", "STRING")
+    RETURN_NAMES = ("where", "preview", "info")
+    FUNCTION = "build"
+    CATEGORY = "TARA-H3/Universal Swap"
+
+    def build(
+        self,
+        images,
+        where_prompt,
+        owl_threshold=0.25,
+        sim_threshold=0.56,
+        margin=1,
+        frame_level=False,
+        owl_model="google/owlv2-large-patch14-ensemble",
+    ):
+        n, H_px, W_px = int(images.shape[0]), int(images.shape[1]), int(images.shape[2])
+        T = _WHERE.latent_of(n - 1) + 1
+        h, w = H_px // 32, W_px // 32
+        thw = (T, h, w)
+
+        pil_frames = None
+        vkey = _video_key(images, _WHERE.DEFAULT_VJEPA2_ID)
+        feats = _VJEPA_CACHE.get(vkey)
+        if feats is None:
+            pil_frames = _WHERE.to_pil_frames(images)
+            feats = _WHERE.extract_vjepa2_features(pil_frames, model_id=_WHERE.DEFAULT_VJEPA2_ID)
+            _VJEPA_CACHE[vkey] = feats
+
+        model_id = str(owl_model or _WHERE.DEFAULT_OWLV2_ID)
+        okey = _video_key(images, f"{model_id}:{where_prompt.strip().lower()}:{thw}")
+        cached_owl = _OWL_CACHE.get(okey)
+        if cached_owl is None:
+            if pil_frames is None:
+                pil_frames = _WHERE.to_pil_frames(images)
+            cached_owl = _WHERE.detect_owlv2_latent_grid(
+                pil_frames,
+                where_prompt,
+                thw,
+                model_id=model_id,
+                threshold=min(0.18, float(owl_threshold)),
+            )
+            _OWL_CACHE[okey] = cached_owl
+        owl_map, owl_scores = cached_owl
+
+        if pil_frames is None:
+            pil_frames = _WHERE.to_pil_frames(images)
+        shot_ids = _WHERE.detect_latent_shot_ids(pil_frames, T)
+
+        where, _, stats = _WHERE.fuse_owlv2_vjepa2_where_map(
+            owl_map,
+            owl_scores,
+            feats,
+            thw,
+            n,
+            owl_threshold=owl_threshold,
+            sim_threshold=sim_threshold,
+            margin=margin,
+            shot_ids=shot_ids,
+            pil_frames=pil_frames,
+        )
+        if frame_level:
+            active_t = where.reshape(T, -1).any(dim=1).float().view(T, 1, 1)
+            where = active_t.expand_as(where).clone()
+            stats["coverage_pct"] = round(float(where.mean().item() * 100.0), 2)
+        info = (
+            f"OWLv2+V-JEPA2 where map ({thw}): {stats['coverage_pct']:.1f}% tokens "
+            f"({stats['active_frames']}/{stats['total_frames']} latent frames, "
+            f"owl={stats['owl_frames']}, jepa_bridged={stats['jepa_bridged_frames']}, "
+            f"sim_max={stats['sim_max']:.2f})"
+        )
+        print(f"[TARA-H3 WhereMap] {info}", flush=True)
+        return (where, _preview(where, images), info)
+
+
+class LFH3MaskToWhereMap:
+    """Drop-in bridge: converts ANY ComfyUI MASK (N, H, W) — e.g. from SuperSAM
+    (Molmo3-4B + SAM 3.1) or SAM 3 — into an H3-aligned TARA_WHERE map (T, H//32, W//32)
+    using H3's exact (1, 4, 4, 4, 4) VAE temporal stride.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mask": ("MASK",),
+                "images": ("IMAGE",),
+                "threshold": ("FLOAT", {"default": 0.20, "min": 0.01, "max": 0.95, "step": 0.05}),
+                "margin": ("INT", {"default": 0, "min": 0, "max": 4}),
+            },
+            "optional": {
+                "frame_level": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    RETURN_TYPES = ("TARA_WHERE", "IMAGE", "STRING")
+    RETURN_NAMES = ("where", "preview", "info")
+    FUNCTION = "convert"
+    CATEGORY = "TARA-H3/Universal Swap"
+
+    def convert(self, mask, images, threshold=0.20, margin=0, frame_level=False):
+        m = mask.detach().cpu().float()
+        if m.ndim == 2:
+            m = m.unsqueeze(0)
+        n = int(images.shape[0])
+        H_px, W_px = int(images.shape[1]), int(images.shape[2])
+        T = _WHERE.latent_of(n - 1) + 1
+        h, w = H_px // 32, W_px // 32
+
+        if m.shape[0] < n:
+            pad = m[-1:].expand(n - m.shape[0], -1, -1)
+            m = torch.cat([m, pad], dim=0)
+        elif m.shape[0] > n:
+            m = m[:n]
+
+        m_grid = F.interpolate(m[:, None], size=(h, w), mode="area")[:, 0]
+        where = torch.zeros((T, h, w), dtype=torch.float32)
+        for t in range(T):
+            f0, f1 = _WHERE.latent_frame_span(t, n)
+            span_max = m_grid[f0 : f1 + 1].max(dim=0).values
+            bin_m = (span_max >= float(threshold)).float()
+            if margin > 0 and bin_m.any():
+                kt = bin_m[None, None]
+                for _ in range(int(margin)):
+                    kt = F.max_pool2d(kt, kernel_size=3, stride=1, padding=1)
+                bin_m = (kt[0, 0] > 0.5).float()
+            where[t] = bin_m
+
+        if frame_level:
+            active_t = where.reshape(T, -1).any(dim=1).float().view(T, 1, 1)
+            where = active_t.expand_as(where).clone()
+
+        active_frames = int(where.reshape(T, -1).any(dim=1).sum().item())
+        cov_pct = float(where.mean().item() * 100.0)
+        info = f"Mask->TARA_WHERE ({(T, h, w)}): {cov_pct:.1f}% tokens ({active_frames}/{T} latent frames)"
+        print(f"[TARA-H3 MaskToWhere] {info}", flush=True)
+        return (where, _preview(where, images), info)
+
+
+class LFH3AutoTimedPrompt:
+    """Zero-long-prompt formatter: turns (source, replacement) from LFH3SwapRoles
+    + active/macro intervals from TARA_WHERE into a clean timed MiniMax-H3 edit prompt.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "where": ("TARA_WHERE",),
+                "source": ("STRING", {"forceInput": True}),
+                "replacement": ("STRING", {"forceInput": True}),
+                "num_frames": ("INT", {"default": 141, "min": 5, "max": 1024}),
+                "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("prompt",)
+    FUNCTION = "build"
+    CATEGORY = "TARA-H3/Universal Swap"
+
+    def build(self, where, source, replacement, num_frames=141, fps=24.0):
+        src = source.strip().rstrip(".")
+        rep = replacement.strip().rstrip(".")
+        T = int(where.shape[0])
+        per_frame_cov = (where.reshape(T, -1) >= 0.5).float().mean(dim=1).tolist()
+        is_person = any(w in _WHERE._PERSON_WORDS for w in src.lower().split())
+
+        states = []
+        for cov_t in per_frame_cov:
+            if cov_t <= 0.0:
+                states.append(0)
+            elif not is_person and cov_t >= 0.75:
+                states.append(2)
+            else:
+                states.append(1)
+
+        segs = []
+        cur = states[0]
+        start_t = 0
+        for t in range(1, T):
+            if states[t] != cur:
+                segs.append((cur, start_t, t - 1))
+                cur = states[t]
+                start_t = t
+        segs.append((cur, start_t, T - 1))
+
+        lines = []
+        for st, t0, t1 in segs:
+            f0 = _WHERE.latent_frame_span(t0, num_frames)[0]
+            f1 = _WHERE.latent_frame_span(t1, num_frames)[1] + 1
+            s0, s1 = f0 / fps, min(num_frames, f1) / fps
+            if st == 0:
+                lines.append(
+                    f"[{s0:.2f}s - {s1:.2f}s] Keep the original shot unchanged. "
+                    "Do not add any new object or person."
+                )
+            elif is_person:
+                lines.append(
+                    f"[{s0:.2f}s - {s1:.2f}s] Replace only the visible {src} with <Subject 1>, "
+                    "preserving exact facial expressions, eyebrow and mouth movements, gaze, pose, gestures, framing and camera motion."
+                )
+            elif st == 2:
+                lines.append(
+                    f"[{s0:.2f}s - {s1:.2f}s] Extreme macro close-up of <Subject 1>, "
+                    f"matching the exact camera pan, zoom, cuts and lighting of <Video 1>. No original {src} or text remains."
+                )
+            else:
+                lines.append(
+                    f"[{s0:.2f}s - {s1:.2f}s] Replace every visible {src} with <Subject 1>, "
+                    f"matching exact positions, count, scale and orientation. No original {src} remains."
+                )
+
+        if is_person:
+            prompt = (
+                "character_swap:\n"
+                "subject_definitions:\n"
+                "<Video 1> supplies every shot, movement, background and transition.\n"
+                f"<Subject 1> is the {rep} from <Picture 1>.\n"
+                "summary:\n"
+                f"Replace the {src} in <Video 1> with <Subject 1> only where the {src} is visible. "
+                "Preserve everything else in <Video 1> unchanged: the scene, background, lighting, held objects, text and camera cuts. "
+                "Never copy the background or setting of <Picture 1>.\n"
+                "detailed_description:\n" + "\n".join(lines)
+            )
+        else:
+            prompt = (
+                "object_swap:\n"
+                "subject_definitions:\n"
+                "<Video 1> supplies every shot, movement, background and transition.\n"
+                f"<Subject 1> is the {rep} from <Picture 1>.\n"
+                "summary:\n"
+                f"Replace the {src} in <Video 1> with <Subject 1> only where the {src} is visible. "
+                "Preserve everything else in <Video 1> unchanged: the scene, background, lighting, framing, text and camera cuts. "
+                "Never copy the background or setting of <Picture 1>.\n"
+                "detailed_description:\n" + "\n".join(lines)
+            )
+        print(f"[TARA-H3 AutoTimedPrompt] {len(segs)} segments for '{src}' -> '{rep}'", flush=True)
+        return (prompt,)
+
+
+class _StepCounter:
+    def __init__(self):
+        self.t, self.n = None, -1
+
+    def __call__(self, args):
+        t = float(args["timestep"].flatten()[0])
+        if self.t is None or t > self.t + 1e-6:
+            self.n = -1
+        if self.t is None or abs(t - self.t) > 1e-6:
+            self.n += 1
+        self.t = t
+        return self.n
+
+
+_MASS_ST = {"ctrl": None}
+
+
+def _install_local_mass():
+    from . import minimax_h3_temporal_fast as fast
+
+    if getattr(fast, "_lf_local_mass", False):
+        return
+    previous = fast.attention
+
+    def attention(q, k, v, plan, flash=fast.flash_with_lse, **kw):
+        c = _MASS_ST["ctrl"]
+        if c is None or not c["on"]:
+            return previous(q, k, v, plan, flash=flash, **kw)
+        idx = c["block"]
+        c["block"] += 1
+        if not (c["first_block"] <= idx <= c["last_block"]):
+            return previous(q, k, v, plan, flash=flash, **kw)
+        w = c["w"].to(k.device, torch.float32)
+        if w.numel() != plan.target_stop - plan.target_start:
+            raise RuntimeError(
+                f"LocalMass where has {w.numel()} tokens, expected {plan.target_stop - plan.target_start}"
+            )
+        old_ml = getattr(plan, "mass_log", 0.0)
+        base_ml = float(old_ml) if not torch.is_tensor(old_ml) else old_ml.to(k.device, torch.float32)
+        dl = c["delta_log"]
+        if torch.is_tensor(dl):
+            dl = dl.to(k.device, torch.float32)
+        local_ml = torch.where(
+            w >= 0.5,
+            base_ml + dl,
+            torch.as_tensor(base_ml, device=k.device, dtype=torch.float32),
+        )
+        plan.mass_log = local_ml
+        if c.get("pic_boost", 0.0) > 0.0 and c.get("img_spans"):
+            gain = torch.where(
+                w >= 0.5,
+                torch.tensor(c["pic_boost"], device=k.device, dtype=torch.float32),
+                torch.tensor(0.0, device=k.device, dtype=torch.float32),
+            )
+            biases = list(kw.get("reference_biases") or [])
+            for ia, ib in c["img_spans"]:
+                biases.append((ia, ib, gain))
+            kw = {**kw, "reference_biases": biases}
+        c["calls"] += 1
+        try:
+            return previous(q, k, v, plan, flash=flash, **kw)
+        finally:
+            plan.mass_log = old_ml
+
+    fast.attention = attention
+    fast._lf_local_mass = True
+
+
+class LFH3LocalMassControl:
+    """Exact per-token TARA reference mass control with automatic area/subject scaling
+    and automatic structure guidance for large subjects & close-up faces:
+      - Outside where==0: mass_log = 0.0 (bit-for-bit identical to native H3 + TARA).
+      - Inside where==1: scales <Video 1> attention mass by inside_mass (auto-adapted
+        when auto_scale=True, or strictly manual when auto_scale=False).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "where": ("TARA_WHERE",),
+                "inside_mass": ("FLOAT", {"default": 0.15, "min": 0.01, "max": 2.0, "step": 0.05}),
+                "steps": ("STRING", {"default": "0-3"}),
+                "first_block": ("INT", {"default": 0, "min": 0, "max": 49}),
+                "last_block": ("INT", {"default": 49, "min": 0, "max": 49}),
+            },
+            "optional": {
+                "auto_scale": ("BOOLEAN", {"default": True}),
+                "structure_guidance": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 3.0, "step": 0.05}),
+                "sg_sigma_min": ("FLOAT", {"default": 0.30, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "source": ("STRING", {"forceInput": True}),
+                "pic_boost": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.25}),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "apply"
+    CATEGORY = "TARA-H3/Universal Swap"
+
+    def apply(
+        self,
+        model,
+        where,
+        inside_mass,
+        steps,
+        first_block,
+        last_block,
+        auto_scale=True,
+        structure_guidance=1.0,
+        sg_sigma_min=0.30,
+        source="",
+        pic_boost=0.0,
+    ):
+        _install_local_mass()
+        rng = lambda x: tuple(int(y) for y in x.replace(" ", "").split("-")) if "-" in x else (int(x),) * 2
+        lo, hi = rng(steps)
+
+        w3 = where.detach().float()
+        if w3.ndim == 3:
+            per_frame_cov = (w3 >= 0.5).float().mean(dim=(1, 2))
+            active_frames = per_frame_cov > 0
+            cov = float(per_frame_cov[active_frames].mean().item()) if bool(active_frames.any()) else 0.0
+        else:
+            per_frame_cov = None
+            cov = float((w3 >= 0.5).float().mean().item())
+
+        src_clean = (source or "").strip().lower()
+        is_person = True if not src_clean else any(tok in _WHERE._PERSON_WORDS for tok in src_clean.split())
+        has_macro_frames = bool(per_frame_cov is not None and bool((per_frame_cov >= 0.75).any()))
+        is_large_hero = is_person or (cov >= 0.45 and not has_macro_frames)
+
+        eff_mass = float(inside_mass)
+        eff_hi = hi
+        eff_sg = float(structure_guidance)
+        if auto_scale and not is_large_hero:
+            eff_mass = min(eff_mass, 0.02)
+            eff_hi = max(hi, 5)
+        elif auto_scale and is_large_hero and cov > 0.30 and eff_mass < 0.65:
+            t_cov = min(1.0, max(0.0, (cov - 0.30) / 0.25))
+            eff_mass = round(eff_mass + t_cov * (0.65 - eff_mass), 3)
+            if cov >= 0.45:
+                eff_hi = min(hi, lo + 1)
+        if auto_scale and is_large_hero and cov >= 0.45 and eff_sg <= 1.001:
+            eff_sg = 1.65
+
+        w = where.flatten().float()
+        delta_log_scalar = math.log(max(1e-4, eff_mass))
+        if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
+            is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
+            dl_early = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
+            dl_late = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
+        else:
+            dl_early = delta_log_scalar
+            dl_late = delta_log_scalar
+
+        m = model.clone()
+        prev = m.model_options.get("model_function_wrapper")
+        tara_marker = next(
+            (v for _, v in m.model_options.items() if isinstance(v, dict) and "structure_guidance" in v),
+            None,
+        )
+        tara_sg_active = bool(tara_marker and float(tara_marker.get("structure_guidance", 1.0)) > 1.0)
+        video_index = int(tara_marker.get("video_index", 1)) if tara_marker else 1
+        step = _StepCounter()
+        free_cache = [None, None]
+
+        def wrapper(fn, args):
+            n = step(args)
+            img_spans = []
+            if float(pic_boost) > 0.0:
+                payload = args["c"].get("minimax_payload") or {}
+                lay = payload.get("layout")
+                refs = payload.get("refs") or []
+                if lay is not None and refs:
+                    cursor = next((s[1] for s in lay.segments if s[2] == "text"), 0)
+                    for ref in refs:
+                        kind = ref.get("kind")
+                        if kind == "image":
+                            rows = (ref["latent_h"] // 2) * (ref["latent_w"] // 2)
+                            img_spans.append((cursor, cursor + rows))
+                            cursor += rows
+                        elif kind == "audio":
+                            cursor += 2 * ref["ref_audio_t"]
+                        elif kind in ("video", "video_audio"):
+                            cursor += 2 * ref.get("ref_audio_t", 0)
+                            cursor += ref["latent_t"] * (ref["latent_h"] // 2) * (ref["latent_w"] // 2)
+            cur_dl = dl_early if n <= lo + 2 else dl_late
+            c = _MASS_ST["ctrl"] = {
+                "on": lo <= n <= eff_hi and (abs(eff_mass - 1.0) > 1e-3 or float(pic_boost) > 0.0),
+                "w": w,
+                "delta_log": cur_dl,
+                "pic_boost": float(pic_boost),
+                "img_spans": img_spans,
+                "first_block": int(first_block),
+                "last_block": int(last_block),
+                "block": 0,
+                "calls": 0,
+            }
+            try:
+                result = prev(fn, args) if prev else fn(args["input"], args["timestep"], **args["c"])
+            finally:
+                _MASS_ST["ctrl"] = None
+                if n == lo:
+                    print(
+                        f"[TARA-H3 LocalMass] step {n}: calls={c['calls']}, "
+                        f"eff_mass={eff_mass} (base={inside_mass}, auto_scale={auto_scale}, "
+                        f"large_hero={is_large_hero}, cov={cov*100:.1f}%, steps={lo}-{eff_hi}), "
+                        f"eff_sg={eff_sg if not tara_sg_active else 1.0} (sigma>={sg_sigma_min}), "
+                        f"active_tokens={int((w >= 0.5).sum())}/{w.numel()}",
+                        flush=True,
+                    )
+
+            sigma = float(args["timestep"].flatten()[0])
+            if eff_sg > 1.0 and not tara_sg_active and sigma >= float(sg_sigma_min):
+                conds = args["c"]
+                payload = conds.get("minimax_payload")
+                native = payload.get("layout") if isinstance(payload, dict) else None
+                from . import minimax_h3_native_temporal as nt
+
+                if payload is not None and native is not None:
+                    if free_cache[0] is not native:
+                        free_cache[:] = [native, nt.structure_free_payload(payload, native, video_index)]
+                        print(
+                            f"[TARA-H3 LocalMass] auto structure guidance w={eff_sg:g} at sigma >= {sg_sigma_min:g}",
+                            flush=True,
+                        )
+                    free_args = dict(args, c=dict(conds, minimax_payload=free_cache[1]))
+                    free = fn(free_args["input"], free_args["timestep"], **free_args["c"])
+                    result = nt.structure_guided(result, free, eff_sg)
+            return result
+
+        m.set_model_unet_function_wrapper(wrapper)
+        return (m,)
+
+
+NODE_CLASS_MAPPINGS = {
+    "LFH3SwapRoles": LFH3SwapRoles,
+    "LFH3VJepa2WhereMap": LFH3VJepa2WhereMap,
+    "LFH3MaskToWhereMap": LFH3MaskToWhereMap,
+    "LFH3AutoTimedPrompt": LFH3AutoTimedPrompt,
+    "LFH3LocalMassControl": LFH3LocalMassControl,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "LFH3SwapRoles": "TARA H3 Swap Roles (Qwen3-VL Plato's Key)",
+    "LFH3VJepa2WhereMap": "TARA H3 OWLv2 + V-JEPA 2 Where Map",
+    "LFH3MaskToWhereMap": "TARA H3 Mask (SuperSAM / Molmo / SAM3) -> Where Map",
+    "LFH3AutoTimedPrompt": "TARA H3 Auto Timed Swap Prompt",
+    "LFH3LocalMassControl": "TARA H3 Local Reference Mass Control",
+}
