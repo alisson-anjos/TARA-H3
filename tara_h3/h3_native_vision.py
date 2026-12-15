@@ -17,8 +17,13 @@ import json
 from pathlib import Path
 import re
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

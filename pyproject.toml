@@ -1,10 +1,10 @@
 [project]
 name = "tara-h3"
-description = "TARA-H3: Temporally Aligned Reference Attention for MiniMax H3 in ComfyUI. Aligns a native reference video with the generated video in time (shared RoPE clock + bounded temporal attention bias), with fast exact attention backends."
-version = "0.5.1"
+description = "TARA-H3: Temporally Aligned Reference Attention and Universal Video Swap (Qwen3-VL Plato's Key, native OWLv2 + V-JEPA 2, SuperSAM bridge, per-token Local Mass Control) for MiniMax H3 in ComfyUI."
+version = "0.6.0"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["huggingface_hub", "safetensors", "tokenizers"]
 
 [project.optional-dependencies]
 fast = ["sageattention", "triton"]
