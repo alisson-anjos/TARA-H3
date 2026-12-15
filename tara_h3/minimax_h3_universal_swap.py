@@ -299,6 +299,17 @@ class LFH3VJepa2WhereMap:
                         ),
                     },
                 ),
+                "use_predictor_occlusion": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": (
+                            "Optional V-JEPA 2 12-layer Predictor pass (OFF by default, zero extra downloads). "
+                            "Enable when the target disappears behind hands, walls, or another person for long occlusions: "
+                            "the Predictor forecasts latent object features across hidden frames from visible context."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -316,6 +327,7 @@ class LFH3VJepa2WhereMap:
         margin=1,
         frame_level=False,
         owl_model="google/owlv2-large-patch14-ensemble",
+        use_predictor_occlusion=False,
     ):
         n, H_px, W_px = int(images.shape[0]), int(images.shape[1]), int(images.shape[2])
         T = _WHERE.latent_of(n - 1) + 1
@@ -362,6 +374,17 @@ class LFH3VJepa2WhereMap:
             shot_ids=shot_ids,
             pil_frames=pil_frames,
         )
+        pred_recovered = 0
+        if use_predictor_occlusion:
+            where, pred_recovered = _WHERE.refine_occlusions_with_predictor(
+                pil_frames,
+                where,
+                model_id=_WHERE.DEFAULT_VJEPA2_ID,
+            )
+            if pred_recovered > 0:
+                stats["active_frames"] = int(where.reshape(T, -1).any(dim=1).sum().item())
+                stats["coverage_pct"] = round(float(where.mean().item() * 100.0), 2)
+                stats["jepa_bridged_frames"] = int(stats["jepa_bridged_frames"]) + pred_recovered
         if frame_level:
             active_t = where.reshape(T, -1).any(dim=1).float().view(T, 1, 1)
             where = active_t.expand_as(where).clone()
@@ -369,7 +392,8 @@ class LFH3VJepa2WhereMap:
         info = (
             f"OWLv2+V-JEPA2 where map ({thw}): {stats['coverage_pct']:.1f}% tokens "
             f"({stats['active_frames']}/{stats['total_frames']} latent frames, "
-            f"owl={stats['owl_frames']}, jepa_bridged={stats['jepa_bridged_frames']}, "
+            f"owl={stats['owl_frames']}, jepa_bridged={stats['jepa_bridged_frames']}"
+            f"{f', pred_occ={pred_recovered}' if use_predictor_occlusion else ''}, "
             f"sim_max={stats['sim_max']:.2f})"
         )
         print(f"[TARA-H3 WhereMap] {info}", flush=True)

@@ -293,6 +293,99 @@ def load_native_vjepa2(
     return model.to(device=device, dtype=dtype).eval()
 
 
+class NativeVJEPA2Predictor(nn.Module):
+    """Native ComfyUI V-JEPA 2 12-layer Predictor (predicts masked tubelet features from visible context)."""
+
+    def __init__(self, cfg: dict):
+        super().__init__()
+        ops = _comfy_ops()
+        enc_hidden = int(cfg.get("hidden_size", 1024))
+        pred_hidden = int(cfg.get("pred_hidden_size", 384))
+        pred_heads = int(cfg.get("pred_num_attention_heads", 12))
+        pred_layers = int(cfg.get("pred_num_hidden_layers", 12))
+        pred_mlp = float(cfg.get("pred_mlp_ratio", 4.0))
+        num_masks = int(cfg.get("pred_num_mask_tokens", 10))
+        eps = float(cfg.get("layer_norm_eps", 1e-6))
+
+        self.embed = ops.Linear(enc_hidden, pred_hidden, bias=True)
+        self.mask_tokens = nn.Parameter(torch.zeros(num_masks, 1, 1, pred_hidden))
+        self.layers = nn.ModuleList(
+            [_VJEPA2Block(pred_hidden, pred_heads, pred_mlp, eps, True, ops) for _ in range(pred_layers)]
+        )
+        self.norm = ops.LayerNorm(pred_hidden, eps=eps)
+        self.proj = ops.Linear(pred_hidden, enc_hidden, bias=True)
+
+    def forward(
+        self,
+        ctx_feat: torch.Tensor,
+        ctx_pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        tgt_pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """Predict target token features [B, N_tgt, enc_hidden] from visible context [B, N_ctx, enc_hidden]."""
+        B, N_ctx, _ = ctx_feat.shape
+        N_tgt = int(tgt_pos[0].shape[0])
+        x_ctx = self.embed(ctx_feat)
+        x_tgt = self.mask_tokens[0].expand(B, N_tgt, -1)
+        x = torch.cat([x_ctx, x_tgt], dim=1)
+        pos_ids = (
+            torch.cat([ctx_pos[0], tgt_pos[0]], dim=0),
+            torch.cat([ctx_pos[1], tgt_pos[1]], dim=0),
+            torch.cat([ctx_pos[2], tgt_pos[2]], dim=0),
+        )
+        for blk in self.layers:
+            x = blk(x, pos_ids)
+        return self.proj(self.norm(x[:, N_ctx:]))
+
+
+def load_native_vjepa2_with_predictor(
+    model_id: str,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[NativeVJEPA2Encoder, nn.Module, NativeVJEPA2Predictor]:
+    """Load full 24-layer V-JEPA 2 encoder + layernorm + 12-layer predictor from the same local safetensors."""
+    slug = model_id.split("/")[-1]
+    local_dir = _models_subdir(f"vjepa2/{slug}")
+    files = _ensure_hf_files(model_id, local_dir, ("config.json", "model.safetensors"))
+    cfg = json.loads(files["config.json"].read_text(encoding="utf-8"))
+    ops = _comfy_ops()
+    num_layers = int(cfg.get("num_hidden_layers", 24))
+    enc = NativeVJEPA2Encoder(cfg, max_layer=num_layers)
+    enc_ln = ops.LayerNorm(int(cfg.get("hidden_size", 1024)), eps=float(cfg.get("layer_norm_eps", 1e-6)))
+    pred = NativeVJEPA2Predictor(cfg)
+
+    sd_raw = _load_safetensors_state(files["model.safetensors"])
+    sd_enc, sd_ln, sd_pred = {}, {}, {}
+    for k, v in sd_raw.items():
+        if k.startswith("encoder.layernorm."):
+            sd_ln[k[len("encoder.layernorm.") :]] = v
+        elif k.startswith("encoder."):
+            sd_enc[k[len("encoder.") :]] = v
+        elif k.startswith("predictor."):
+            sub = k[len("predictor.") :]
+            if sub.startswith("embeddings.predictor_embeddings."):
+                sd_pred["embed." + sub.split("predictor_embeddings.")[1]] = v
+            elif sub == "embeddings.mask_tokens":
+                sd_pred["mask_tokens"] = v
+            elif sub.startswith("layer."):
+                sd_pred["layers." + sub[len("layer.") :]] = v
+            elif sub.startswith("layernorm."):
+                sd_pred["norm." + sub[len("layernorm.") :]] = v
+            elif sub.startswith("proj."):
+                sd_pred[sub] = v
+    del sd_raw
+
+    m_enc, _ = enc.load_state_dict(sd_enc, strict=False)
+    m_ln, _ = enc_ln.load_state_dict(sd_ln, strict=True)
+    m_pred, _ = pred.load_state_dict(sd_pred, strict=True)
+    if m_enc or m_ln or m_pred:
+        raise RuntimeError(f"Native V-JEPA 2 predictor missing keys: enc={m_enc[:4]} ln={m_ln[:4]} pred={m_pred[:4]}")
+    return (
+        enc.to(device=device, dtype=dtype).eval(),
+        enc_ln.to(device=device, dtype=dtype).eval(),
+        pred.to(device=device, dtype=dtype).eval(),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pure-Python OpenAI CLIP BPE Tokenizer (for OWLv2 — zero `transformers`)
 # ---------------------------------------------------------------------------

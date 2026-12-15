@@ -506,3 +506,83 @@ def fuse_owlv2_vjepa2_where_map(
         "sim_max": round(float(sim.max().item()), 3),
     }
     return final, sim, stats
+
+
+def refine_occlusions_with_predictor(
+    pil_frames: list["Image.Image"],
+    where: torch.Tensor,
+    model_id: str = DEFAULT_VJEPA2_ID,
+    pred_threshold: float = 0.52,
+    device: str | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Optional V-JEPA 2 12-layer Predictor pass for long occlusions.
+
+    Masks tubelets where `where` is currently empty and uses the V-JEPA 2 Predictor to
+    predict their latent representations from visible tubelets. Tokens whose predicted
+    representation aligns with the visible object prototype (>= pred_threshold) are
+    recovered into `where`.
+    """
+    T, h, w = int(where.shape[0]), int(where.shape[1]), int(where.shape[2])
+    active_t = where.reshape(T, -1).any(dim=1)
+    n_act = int(active_t.sum().item())
+    if n_act == 0 or n_act == T or len(pil_frames) < 4:
+        return where, 0
+
+    dev, dtype = _NV.get_compute_device_and_dtype(device)
+    enc, enc_ln, pred = _NV.load_native_vjepa2_with_predictor(model_id, device=dev, dtype=dtype)
+    try:
+        n_px = len(pil_frames)
+        idx = np.linspace(0, n_px - 1, 16).astype(int)
+        arr = np.stack([np.asarray(pil_frames[i].resize((256, 256)), dtype=np.float32) / 255.0 for i in idx], axis=0)
+        t_vid = torch.from_numpy(arr).permute(0, 3, 1, 2)  # [16, 3, 256, 256]
+        mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+        vid = ((t_vid - mean) / std).unsqueeze(0).to(device=dev, dtype=dtype)
+
+        with torch.no_grad():
+            hs = enc.forward_hidden_states(vid, target_layers=(len(enc.layer),))
+            h_full = enc_ln(hs[0])  # [1, 8*256, 1024]
+            pos_t, pos_h, pos_w = enc._pos_ids(h_full.shape[1], dev)
+
+            # Map `where` [T, h, w] -> [8, 16, 16]
+            w_idx = torch.linspace(0, T - 1, 8).long()
+            w_8 = F.interpolate(where[w_idx][:, None].float(), size=(16, 16), mode="bilinear", align_corners=False)[:, 0]
+            w_8_bin = (w_8 >= 0.35).to(dev)  # [8, 16, 16]
+            vis_tube = w_8_bin.reshape(8, -1).any(dim=1)  # [8]
+            if bool(vis_tube.all()) or not bool(vis_tube.any()):
+                return where, 0
+
+            h_grid = h_full[0].view(8, 16, 16, -1).float()
+            obj_vecs = h_grid[w_8_bin]
+            if obj_vecs.numel() == 0:
+                return where, 0
+            obj_proto = F.normalize(obj_vecs.mean(dim=0, keepdim=True), dim=-1)[0]  # [1024]
+
+            is_ctx = vis_tube[pos_t]
+            is_tgt = ~is_ctx
+            tgt_pred = pred(
+                h_full[:, is_ctx],
+                (pos_t[is_ctx], pos_h[is_ctx], pos_w[is_ctx]),
+                (pos_t[is_tgt], pos_h[is_tgt], pos_w[is_tgt]),
+            )[0].float()
+            pred_sim = F.cosine_similarity(tgt_pred, obj_proto.unsqueeze(0), dim=-1)  # [N_tgt]
+
+            # Build recovered mask on the 8x16x16 grid for occluded tubelets
+            rec_8 = torch.zeros((8, 16, 16), dtype=torch.float32, device=dev)
+            rec_8[pos_t[is_tgt], pos_h[is_tgt], pos_w[is_tgt]] = (pred_sim >= float(pred_threshold)).float()
+            # Map back to [T, h, w] ONLY on currently empty latent frames
+            rec_full = F.interpolate(
+                rec_8[None, None],
+                size=(T, h, w),
+                mode="nearest",
+            )[0, 0].cpu()
+            out = where.clone()
+            recovered_frames = 0
+            for t in range(T):
+                if not active_t[t] and (rec_full[t] >= 0.5).any():
+                    out[t] = (rec_full[t] >= 0.5).float()
+                    recovered_frames += 1
+            return out, recovered_frames
+    finally:
+        del enc, enc_ln, pred
+        _NV.release_vram()

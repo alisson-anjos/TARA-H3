@@ -2899,7 +2899,8 @@
         0.56,
         1,
         false,
-        "google/owlv2-large-patch14-ensemble"
+        "google/owlv2-large-patch14-ensemble",
+        false
       ]
     },
     {
