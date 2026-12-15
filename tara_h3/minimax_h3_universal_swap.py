@@ -15,6 +15,7 @@ import hashlib
 import math
 from pathlib import Path
 import sys
+import zlib
 
 import torch
 import torch.nn.functional as F
@@ -24,7 +25,7 @@ from . import h3_vjepa2_where as _WHERE
 
 PLATOS_KEY_REPO_ID = "Alissonerdx/TE-PK-Minimax-H3"
 PLATOS_KEY_FILE = "qwen3vl/h3_swap_roles_qwen3vl_pk.safetensors"
-PLATOS_KEY_TOKENIZER_FILE = "qwen3vl/tokenizer.json"
+PLATOS_KEY_TOKENIZER_TENSOR = "tokenizer_json_zlib"
 
 _VJEPA_CACHE: dict[str, torch.Tensor] = {}
 _OWL_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -46,26 +47,20 @@ def _default_platos_key_dir() -> Path:
     return base
 
 
-def _ensure_platos_key_files(repo_id: str = PLATOS_KEY_REPO_ID) -> tuple[Path, Path]:
-    """Return local (safetensors_path, tokenizer_path) in ComfyUI/models/clip_projections/,
-    downloading from HuggingFace if missing.
+def _ensure_platos_key_file(repo_id: str = PLATOS_KEY_REPO_ID) -> Path:
+    """Return local safetensors path in ComfyUI/models/clip_projections/,
+    downloading the single-file Plato's Key (with embedded tokenizer) from HuggingFace if missing.
     """
     local_dir = _default_platos_key_dir()
     pk_path = local_dir / "h3_swap_roles_qwen3vl_pk.safetensors"
-    tok_path = local_dir / "h3_swap_roles_qwen3vl_tokenizer.json"
 
-    if not pk_path.is_file() or not tok_path.is_file():
+    if not pk_path.is_file():
         from huggingface_hub import hf_hub_download
 
-        if not pk_path.is_file():
-            print(f"[TARA-H3] Downloading Qwen3-VL Swap Roles Plato's Key -> {pk_path}", flush=True)
-            dl_pk = Path(hf_hub_download(repo_id=repo_id, filename=PLATOS_KEY_FILE))
-            pk_path.write_bytes(dl_pk.read_bytes())
-        if not tok_path.is_file():
-            print(f"[TARA-H3] Downloading Qwen3-VL tokenizer -> {tok_path}", flush=True)
-            dl_tok = Path(hf_hub_download(repo_id=repo_id, filename=PLATOS_KEY_TOKENIZER_FILE))
-            tok_path.write_bytes(dl_tok.read_bytes())
-    return pk_path, tok_path
+        print(f"[TARA-H3] Downloading Qwen3-VL Swap Roles Plato's Key -> {pk_path}", flush=True)
+        dl_pk = Path(hf_hub_download(repo_id=repo_id, filename=PLATOS_KEY_FILE))
+        pk_path.write_bytes(dl_pk.read_bytes())
+    return pk_path
 
 
 @lru_cache(maxsize=1)
@@ -73,19 +68,42 @@ def _load_swap_roles_model():
     from safetensors import safe_open
     from tokenizers import Tokenizer
 
-    pk_path, tok_path = _ensure_platos_key_files()
+    pk_path = _ensure_platos_key_file()
     with safe_open(str(pk_path), framework="pt", device="cpu") as f:
         meta = f.metadata() or {}
         if meta.get("format") != _ROLES.FORMAT:
             raise ValueError(f"Incompatible Plato's Key format: {meta.get('format')!r}")
         expected_sha = meta.get("tokenizer_sha256", "")
-        actual_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
-        if expected_sha and expected_sha != actual_sha:
-            raise ValueError(
-                f"Qwen3-VL tokenizer SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
-            )
-        key = {k: f.get_tensor(k) for k in f.keys()}
-    return Tokenizer.from_file(str(tok_path)), key
+        keys = list(f.keys())
+
+        if PLATOS_KEY_TOKENIZER_TENSOR in keys:
+            raw_tok = zlib.decompress(bytes(f.get_tensor(PLATOS_KEY_TOKENIZER_TENSOR).numpy()))
+            actual_sha = hashlib.sha256(raw_tok).hexdigest()
+            if expected_sha and expected_sha != actual_sha:
+                raise ValueError(
+                    f"Embedded Qwen3-VL tokenizer SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+                )
+            tok = Tokenizer.from_str(raw_tok.decode("utf-8"))
+        else:
+            # Legacy fallback for older .safetensors without embedded tokenizer_json_zlib
+            tok_path = pk_path.parent / "h3_swap_roles_qwen3vl_tokenizer.json"
+            if not tok_path.is_file():
+                tok_path = pk_path.parent / "tokenizer.json"
+            if not tok_path.is_file():
+                raise FileNotFoundError(
+                    f"{pk_path} does not contain embedded '{PLATOS_KEY_TOKENIZER_TENSOR}' "
+                    f"and no external tokenizer.json was found in {pk_path.parent}. "
+                    f"Delete {pk_path} to re-download the bundled single-file Plato's Key."
+                )
+            actual_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
+            if expected_sha and expected_sha != actual_sha:
+                raise ValueError(
+                    f"Qwen3-VL tokenizer SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+                )
+            tok = Tokenizer.from_file(str(tok_path))
+
+        key = {k: f.get_tensor(k) for k in keys if k != PLATOS_KEY_TOKENIZER_TENSOR}
+    return tok, key
 
 
 class LFH3SwapRoles:

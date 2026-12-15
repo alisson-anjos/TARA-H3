@@ -29,19 +29,18 @@ flowchart LR
 ## 1. Qwen3-VL Swap Roles Plato's Key (`LFH3SwapRoles`)
 
 ### What it is and why it exists
-Instead of asking users to write multi-paragraph structured prompts or running a heavy LLM just to parse `"Replace the woman with the pink hair woman"`, `LFH3SwapRoles` uses a **20.6 MB closed-form Ridge Plato's Key** calibrated directly from **`Qwen3-VL-32B`**'s vocabulary embeddings (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`):
+Instead of asking users to write multi-paragraph structured prompts or running a heavy LLM just to parse `"Replace the woman with the pink hair woman"`, `LFH3SwapRoles` uses a **single-file 22.6 MB closed-form Ridge Plato's Key** calibrated directly from **`Qwen3-VL-32B`**'s vocabulary embeddings (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`), with the exact Qwen3-VL `tokenizer.json` embedded inside as a zlib-compressed `uint8` tensor (`tokenizer_json_zlib`, SHA-256 verified):
 
 - **HuggingFace repo:** [`Alissonerdx/TE-PK-Minimax-H3`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl)
-- **Files:**
-  - `qwen3vl/h3_swap_roles_qwen3vl_pk.safetensors` (`20.6 MB`: `vocab [151936, 64] fp16`, `projection [576, 512] fp32`, `readout [1089, 3] fp32`)
-  - `qwen3vl/tokenizer.json` (`7.0 MB`: exact Qwen3-VL tokenizer verified by SHA-256)
+- **Single self-contained file:**
+  - `qwen3vl/h3_swap_roles_qwen3vl_pk.safetensors` (`22.6 MB`: `vocab [151936, 64] fp16`, `projection [576, 512] fp32`, `readout [1089, 3] fp32`, + embedded `tokenizer_json_zlib [uint8]` `1.92 MB`, SHA-256 verified)
 - **Calibration metrics:** `fit = 16,500`, `ridge = 0.005`, **95.5% exact role extraction** (`2,865 / 3,000` validation prompts), **`< 1 ms` on CPU**.
 
 #### Why Build a Plato's Key for Qwen3-VL Itself? (Self-Key Design)
 Most Plato's Keys translate *between* two different models (e.g., Gemma 4 → Qwen3-VL-32B). Here, we built a **self-readout Plato's Key directly on MiniMax-H3's own native text encoder (`Qwen3-VL-32B`)** for three specific engineering reasons:
-1. **Zero LLM inference & zero VRAM (`< 1 ms` CPU, 20.6 MB):** Running a 32B VLM autoregressively—or loading a second helper LLM—just to parse `"Replace the woman with the pink hair woman"` into `(source, replacement)` wastes seconds and gigabytes of VRAM. Projecting Qwen3-VL's own pretrained token-embedding table (`151,936 × 64` fp16) through a local context window + closed-form Ridge readout (`1089 × 3`) reads the swap roles in `< 1 ms` on CPU without ever loading the 32B weights for parsing.
+1. **Zero LLM inference & zero VRAM (`< 1 ms` CPU, 22.6 MB single file):** Running a 32B VLM autoregressively—or loading a second helper LLM—just to parse `"Replace the woman with the pink hair woman"` into `(source, replacement)` wastes seconds and gigabytes of VRAM. Projecting Qwen3-VL's own pretrained token-embedding table (`151,936 × 64` fp16) through a local context window + closed-form Ridge readout (`1089 × 3`) reads the swap roles in `< 1 ms` on CPU without ever loading the 32B weights for parsing.
 2. **Deterministic, zero hallucination, stronger than regex:** Unlike brittle regex rules, the Ridge readout generalizes across natural English and Portuguese phrasing (`"Transform X into Y"`, `"Replace the X with Y"`, `"Swap X for Y"`, `"Troque X por Y"`), and unlike an autoregressive LLM it never hallucinates broken JSON or extra text—ambiguous inputs fail cleanly so you can switch to `mode = manual`.
-3. **Exact tokenizer & geometry alignment with H3:** Because it uses Qwen3-VL's exact `tokenizer.json` (SHA-256 verified) and token-embedding subspace, role extraction stays natively aligned with H3's text encoder.
+3. **Exact tokenizer & geometry alignment with H3:** Because Qwen3-VL's exact `tokenizer.json` is embedded directly inside the `.safetensors` (SHA-256 verified) alongside its token-embedding subspace, role extraction stays natively aligned with H3's text encoder with zero extra files to manage.
 
 - **Modes:**
   - `contextual` *(default)*: extracts `(source, replacement)` automatically from your 1-line instruction.
@@ -49,13 +48,12 @@ Most Plato's Keys translate *between* two different models (e.g., Gemma 4 → Qw
   - `original`: passes the instruction through untouched.
 
 ### Automatic Download (Default) & Manual Placement
-- **Automatic:** On first execution, `LFH3SwapRoles` automatically downloads both files from [`Alissonerdx/TE-PK-Minimax-H3`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl) into ComfyUI's standard Plato's Key directory (`ComfyUI/models/clip_projections/`, matching [`ComfyUI-H3-Text-Encoders`](https://github.com/alisson-anjos/ComfyUI-H3-Text-Encoders)):
+- **Automatic:** On first execution, `LFH3SwapRoles` automatically downloads the single `.safetensors` file from [`Alissonerdx/TE-PK-Minimax-H3`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl) into ComfyUI's standard Plato's Key directory (`ComfyUI/models/clip_projections/`, matching [`ComfyUI-H3-Text-Encoders`](https://github.com/alisson-anjos/ComfyUI-H3-Text-Encoders)):
   ```text
   ComfyUI/models/clip_projections/
-  ├── h3_swap_roles_qwen3vl_pk.safetensors
-  └── h3_swap_roles_qwen3vl_tokenizer.json
+  └── h3_swap_roles_qwen3vl_pk.safetensors
   ```
-- **Manual (offline / pre-install):** Download both files from the links above and place them in `ComfyUI/models/clip_projections/` (renaming `tokenizer.json` to `h3_swap_roles_qwen3vl_tokenizer.json`). Once present locally, the node never makes a network request.
+- **Manual (offline / pre-install):** Download `h3_swap_roles_qwen3vl_pk.safetensors` from the link above and place it in `ComfyUI/models/clip_projections/`. No separate tokenizer file is needed. Once present locally, the node never makes a network request.
 
 ---
 
@@ -75,8 +73,7 @@ MiniMax-H3's video VAE packs every 17 pixel frames into 5 latent frames with exa
   ```text
   ComfyUI/models/
   ├── clip_projections/
-  │   ├── h3_swap_roles_qwen3vl_pk.safetensors
-  │   └── h3_swap_roles_qwen3vl_tokenizer.json
+  │   └── h3_swap_roles_qwen3vl_pk.safetensors
   ├── vjepa2/vjepa2-vitl-fpc64-256/
   │   ├── config.json
   │   └── model.safetensors
