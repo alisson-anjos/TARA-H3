@@ -276,12 +276,14 @@ def _build_jepa_guider_instance(
                 ref_h = self._ref_h.detach().clone().to(device)
                 ref_dh = self._ref_dh.detach().clone().to(device)
                 T_j = int(ref_h.shape[0])
-                vid_req = vid.detach().clone().to(dtype).requires_grad_(True)
-                # Decode n_guide evenly spaced latent frames through TAEH3 on CUDA
-                T_lat = int(vid_req.shape[2])
+                vid_full = vid.detach().clone().to(dtype)
+                T_lat, H_lat, W_lat = int(vid_full.shape[2]), int(vid_full.shape[3]), int(vid_full.shape[4])
                 n_lat_sub = min(T_lat, n_guide)
                 idx_lat = torch.linspace(0, T_lat - 1, n_lat_sub, device=device).long()
-                rgb = _taeh3_decode_cuda(taeh3, vid_req[:, :, idx_lat])  # [1, T_px, 3, H, W]
+                # Compute gradient on the subsampled tensor, then smoothly interpolate
+                # across ALL T_lat frames so no frame ever gets a discontinuous zero-grad jump.
+                vid_sub = vid_full[:, :, idx_lat].detach().clone().requires_grad_(True)
+                rgb = _taeh3_decode_cuda(taeh3, vid_sub)  # [1, T_px, 3, H, W]
                 T_px = int(rgb.shape[1])
                 idx_px = torch.linspace(0, T_px - 1, n_guide, device=device).long()
                 pred_h = _vjepa2_grid_features(vjepa, rgb[0, idx_px])  # [T_j, 16, 16, D]
@@ -310,7 +312,16 @@ def _build_jepa_guider_instance(
                     loss_scene = torch.tensor(0.0, device=device)
 
                 loss = float(motion_weight) * loss_motion + float(scene_weight) * loss_scene
-                grad = torch.autograd.grad(loss, vid_req)[0]
+                grad_sub = torch.autograd.grad(loss, vid_sub)[0]
+                if n_lat_sub < T_lat:
+                    grad = F.interpolate(
+                        grad_sub.float(),
+                        size=(T_lat, H_lat, W_lat),
+                        mode="trilinear",
+                        align_corners=True,
+                    )
+                else:
+                    grad = grad_sub.float()
 
             if offload_after_step:
                 taeh3.to("cpu")

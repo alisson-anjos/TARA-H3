@@ -867,11 +867,11 @@ class LFH3LocalMassControl:
                 "mask_ref_bg": (
                     "BOOLEAN",
                     {
-                        "default": True,
+                        "default": False,
                         "tooltip": (
-                            "Automatically detects border-connected background tokens inside <Picture 1>'s own latent "
-                            "(e.g. white/blue studio backdrops) and excludes them from DiT attention, so <Picture 1> can never "
-                            "paste a rectangular backdrop onto the video while keeping internal object details intact."
+                            "Automatically detects border-connected studio backdrop tokens inside <Picture 1> "
+                            "and excludes them from DiT attention. Great for isolated products/cans on a solid backdrop; "
+                            "keep False for portraits wearing white/light clothes on a white background so clothes are never clipped."
                         ),
                     },
                 ),
@@ -896,7 +896,7 @@ class LFH3LocalMassControl:
         source="",
         pic_boost=0.0,
         adaptive_feedback=True,
-        mask_ref_bg=True,
+        mask_ref_bg=False,
     ):
         _install_local_mass()
         rng = lambda x: tuple(int(y) for y in x.replace(" ", "").split("-")) if "-" in x else (int(x),) * 2
