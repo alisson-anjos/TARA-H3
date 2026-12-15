@@ -3098,7 +3098,7 @@
         "text": ""
       },
       "widgets_values": [
-        "\u2022 MiniMax H3 Ref2VA + Pika H3 Flex LoRA runs at CFG = 1.0 in 6 steps (lcm + ManualSigmas).\n\u2022 Qwen3-VL-32B is MiniMax-H3's native text encoder (you can also swap in a Plato's Key encoder from ComfyUI-H3-Text-Encoders).\n\u2022 Both Video VAE and Audio VAE are required so H3 preserves original audio timing cleanly."
+        "\u2022 MiniMax H3 Ref2VA + Pika H3 Flex LoRA runs at CFG = 1.0 in 6 steps (lcm + ManualSigmas).\n\u2022 Qwen3-VL-32B is MiniMax-H3's native text encoder (you can also swap in a Plato's Key encoder from ComfyUI-H3-Text-Encoders).\n\u2022 Both Video VAE and Audio VAE are required so H3 preserves original audio timing cleanly.\n\u2022 Multi-sampler support: auto_scale automatically detects gentle schedules (DMAD 8-step euler+beta, or Base H3 without LoRA at 20 steps euler+simple, cfg=2.0) and switches to sigma-based gating."
       ],
       "color": "#2a4858",
       "bgcolor": "#1e3340"
@@ -3124,7 +3124,7 @@
         "text": ""
       },
       "widgets_values": [
-        "\u2022 Keep source video at 24 fps; H3's VAE packs every 17 frames into 5 latent frames (ideal counts: 22, 39, 56, 73, 90, 107, 124, 141).\n\u2022 TARAH3FitVideo preserves aspect ratio while rounding to H3's exact 32px spatial stride.\n\u2022 Use a clean, sharp <Picture 1> showing your target object or character clearly."
+        "\u2022 Keep source video at 24 fps; H3's VAE packs every 17 frames into 5 latent frames (ideal counts: 22, 39, 56, 73, 90, 107, 124, 141).\n\u2022 TARAH3FitVideo preserves aspect ratio while rounding to H3's exact 32px spatial stride.\n\u2022 Use a clean, sharp <Picture 1> showing your target object or character clearly.\n\u2022 Native HD & Long Clips: auto_scale automatically scales token mass for 10-15s clips (243+ frames) and applies per-frame target-only K/V identity softening at 0.50 MP - 1.0 MP (zero upscaling needed)."
       ],
       "color": "#3f513b",
       "bgcolor": "#2b3828"

@@ -207,7 +207,18 @@ flowchart TD
 **Why Analysis-Only (`no_grad`) instead of backpropagating through TAEH3 into `x0_pred`?**
 1. **Zero adversarial color shift:** Backpropagating a frozen ViT loss directly into `x0_pred` (even through an exact VAE, and especially through a tiny autoencoder like `TAEH3`) finds high-frequency/color shortcuts that desaturate human skin and oversaturate hair. Keeping `TAEH3 + V-JEPA 2` strictly in `torch.no_grad()` and steering only the clean DiT attention normalizer (`mass_log`) guarantees 100% pure native image quality.
 2. **2× faster & half the VRAM (`~40 ms/step`):** No autograd graph is stored across TAEH3 or V-JEPA 2 blocks.
-3. **Zero temporal flicker:** Because `x0_pred` is never partially edited on a subset of frames, all 42 latent frames remain temporally coherent.
+3. **Zero temporal flicker:** Because `x0_pred` is never partially edited on a subset of frames, all 42+ latent frames remain temporally coherent.
+
+### Resolution, Duration & Multi-Sampler Scaling (`0.25 MP` → `1.0 MP`, `10s+`, `DMAD 8-step`, `Base 20-step`)
+
+In single-stream DiTs like MiniMax-H3 Ref2VA, scaling up resolution (`0.25 MP` → `0.50 MP` / `1.0 MP`) or duration (`6s` → `10–15s`) increases `<Video 1>` tokens from `10,584` up to `35,000+` while `<Picture 1>` stays constant, causing softmax dilution and sharper `Q·K_video` identity spikes. `LFH3LocalMassControl` handles this automatically when `auto_scale = True`:
+
+| Scaling Dimension | Automatic Adaptation in `LFH3LocalMassControl` | Validated Result |
+|---|---|---|
+| **Long Videos (`10–15s`, `> 10,584` tokens)** | Scales `eff_mass` by `token_scale = 10584 / n_vid_tokens` to keep the `<Video 1>` vs `<Picture 1>` softmax mass ratio invariant | `10s` (`243` frames @ `0.25 MP`) swaps end-to-end with exact facial expressions & zero flicker |
+| **Native High-Res (`0.50 MP` – `1.0 MP`, `h×w > 280` tokens/frame)** | Applies **per-frame target-only K/V identity softening** strictly inside `where == 1` on early steps (`k_keep = max(0.45, 1 - 0.75·ln(res_ratio))`, `v_keep = max(0.20, 1 - 1.15·ln(res_ratio))`), while keeping `[0:ta]` and `[tb:]` (`<Video 1>`, `<Picture 1>`, `text`) on clean `(k0, v0)` | Native `544×928` (`0.50 MP`) and `736×1344` (`0.99 MP`) swap cleanly with zero OOM & zero upscaling |
+| **Multi-Step Schedulers (`DMAD 8-step euler+beta`, `Base 20-step euler+simple`)** | Detects gentle schedules (`step 1 sigma >= 0.985` vs Pika Flex `lcm` at `0.973`) and switches `auto_scale` from step-index gating (`0-1`) to **`sigma`-based gating (`sigma >= 0.85`)** | Works on **Pika Flex (6-step `lcm`)**, **DMAD (8-step `euler+beta`)**, and **Base H3 without any LoRA (20-step `euler+simple`, `cfg=2.0`)** |
+| **Optional V-JEPA 2 Predictor (`use_predictor_occlusion = True`)** | Runs the 12-layer `NativeVJEPA2Predictor` (already inside `vjepa2-vitl-fpc64-256/model.safetensors`, zero extra download) combining predicted features (`pred_sim`) + observed features (`obs_sim`) + local z-score saliency (`>= 1.6`) to recover empty occluded tubelets | Recovers occluded/blurred frames (`42/42` active latent frames) without leaking into unrelated cutaways |
 
 ---
 
@@ -261,4 +272,9 @@ This section documents every mechanism tested during development so future contr
 5. **Full-body person turning around** (`2181499815803932.mp4`, kitchen) — `42/42` continuous latent frames, zero revert when turning away.
 6. **Close-up portrait with facial micro-expressions** (`3237030977460759_1.mp4`) — beige wall preserved via V-JEPA 2 silhouette + clean outfit + eyebrows & mouth locked via auto `structure_guidance = 1.65`.
 7. **Non-human character swap with SuperSAM** (`28780885112439129_1.mp4`, `"Replace the doll with police cat."`) — `f=0..140` police cat held by original hands in original bedroom, zero garage leak.
+8. **10-second multi-shot drama close-up** (`shots_5.mp4`, `243` frames @ `0.25 MP`, `"Replace the man with the bearded man."`) — end-to-end swap across bust, extreme eye close-up, walking suit, and profile with exact lip-sync & zero flicker.
+9. **Native High-Resolution (`0.50 MP` = `544×928` & `1.0 MP` = `736×1344`)** — clean native HD swap with both **Pika Flex (6-step `lcm`)** and **Base MiniMax-H3 without any LoRA (20-step `euler+simple`, `cfg=2.0`)**, zero OOM, zero upscaling.
+10. **Multi-person rock concert swap** (`shots_14.mp4`, `"Replace the guitarist with the redhead woman."`) — swaps lead guitarist playing Gibson SG across camera cuts while leaving the bassist and drummer untouched.
+11. **Extreme top-down skateboarding angle** (`23643966789752865.mp4`) — swaps skater cleanly from extreme overhead perspective while keeping board, shoes, and asphalt intact.
+12. **Multi-sampler compatibility (`DMAD 8-step euler+beta` & `Base 20-step euler+simple`)** — validated with `sigma`-based `auto_scale`.
 

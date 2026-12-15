@@ -719,16 +719,29 @@ def _install_local_mass():
             if sb - sa == w.numel():
                 k = k.clone()
                 v = v.clone()
-                ks = k0[:, :, sa:sb].float()
-                vs = v0[:, :, sa:sb].float()
-                m_w = (w >= 0.5).float().view(1, 1, -1, 1)
-                denom = m_w.sum(dim=2, keepdim=True).clamp(min=1.0)
-                if k_keep < 0.999:
-                    k_mean = (ks * m_w).sum(dim=2, keepdim=True) / denom
-                    k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).to(k.dtype)
-                if v_keep < 0.999:
-                    v_mean = (vs * m_w).sum(dim=2, keepdim=True) / denom
-                    v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).to(v.dtype)
+                T_f, R_f = plan.frames, plan.source_frame_rows
+                if T_f * R_f == w.numel():
+                    ks = k0[:, :, sa:sb].float().view(k0.shape[0], k0.shape[1], T_f, R_f, -1)
+                    vs = v0[:, :, sa:sb].float().view(v0.shape[0], v0.shape[1], T_f, R_f, -1)
+                    m_w = (w >= 0.5).float().view(1, 1, T_f, R_f, 1)
+                    denom = m_w.sum(dim=3, keepdim=True).clamp(min=1.0)
+                    if k_keep < 0.999:
+                        k_mean = (ks * m_w).sum(dim=3, keepdim=True) / denom
+                        k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).reshape_as(k0[:, :, sa:sb]).to(k.dtype)
+                    if v_keep < 0.999:
+                        v_mean = (vs * m_w).sum(dim=3, keepdim=True) / denom
+                        v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).reshape_as(v0[:, :, sa:sb]).to(v.dtype)
+                else:
+                    ks = k0[:, :, sa:sb].float()
+                    vs = v0[:, :, sa:sb].float()
+                    m_w = (w >= 0.5).float().view(1, 1, -1, 1)
+                    denom = m_w.sum(dim=2, keepdim=True).clamp(min=1.0)
+                    if k_keep < 0.999:
+                        k_mean = (ks * m_w).sum(dim=2, keepdim=True) / denom
+                        k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).to(k.dtype)
+                    if v_keep < 0.999:
+                        v_mean = (vs * m_w).sum(dim=2, keepdim=True) / denom
+                        v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).to(v.dtype)
                 kv_softened = True
         biases = list(kw.get("reference_biases") or [])
         if c.get("pic_boost", 0.0) > 0.0 and c.get("img_spans"):
@@ -1006,16 +1019,14 @@ class LFH3LocalMassControl:
             token_scale = 10584.0 / float(n_vid_tokens)
             eff_mass = max(0.02, round(eff_mass * token_scale, 4))
         if auto_scale and frame_tokens > 280:
-            # High-resolution spatial tokens (>0.25 MP, e.g. 0.50 MP = 493 tokens/frame) create
-            # sharper Q*K_video spikes inside <Video 1>. Soften K/V strictly for target queries
-            # inside where==1 on early steps (0-2) while keeping ref/text self-attention clean.
+            # High-resolution spatial tokens (>0.25 MP, e.g. 0.50 MP = 493, 1.0 MP = 966 tokens/frame)
+            # create sharper Q*K_video spikes inside <Video 1>. Soften K/V per-frame strictly for target
+            # queries inside where==1 on early steps (0-1) while keeping ref/text self-attention clean
+            # and preserving auto structure_guidance (1.65) so facial expressions & lip-sync stay locked!
             res_ratio = float(frame_tokens) / 252.0
             auto_kv_key = max(0.45, round(1.0 - 0.75 * math.log(res_ratio), 3))
             auto_kv_val = max(0.20, round(1.0 - 1.15 * math.log(res_ratio), 3))
             eff_mass = min(eff_mass, 0.15)
-            eff_hi = max(eff_hi, lo + 2)
-            if eff_sg > 1.001 and structure_guidance <= 1.001:
-                eff_sg = 1.0
         delta_log_scalar = math.log(max(1e-4, eff_mass))
         if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
             is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
