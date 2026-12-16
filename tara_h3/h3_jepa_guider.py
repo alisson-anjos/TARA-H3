@@ -195,6 +195,7 @@ def _build_jepa_guider_instance(
             super().__init__(model_patcher)
             self._step_idx = -1
             self._last_sigma = None
+            self._retried_step0 = False
             self._ref_h: torch.Tensor | None = None
             self._ref_dh: torch.Tensor | None = None
             self._where_jepa: torch.Tensor | None = None
@@ -225,8 +226,10 @@ def _build_jepa_guider_instance(
             sigma = float(timestep.flatten()[0])
             if self._last_sigma is None or sigma > self._last_sigma + 1e-6:
                 self._step_idx = -1
+                self._retried_step0 = False
                 JEPA_CLOSED_LOOP_STATE["dl_per_token"] = None
                 JEPA_CLOSED_LOOP_STATE["active"] = False
+                JEPA_CLOSED_LOOP_STATE["retry_step0_kv"] = False
             if self._last_sigma is None or abs(sigma - self._last_sigma) > 1e-6:
                 self._step_idx += 1
             self._last_sigma = sigma
@@ -307,7 +310,38 @@ def _build_jepa_guider_instance(
                 JEPA_CLOSED_LOOP_STATE["seen"] = True
                 JEPA_CLOSED_LOOP_STATE["mean_in"] = float(mean_in)
                 JEPA_CLOSED_LOOP_STATE["mean_out"] = float(mean_out)
+                JEPA_CLOSED_LOOP_STATE["motion"] = float(motion_sim)
                 JEPA_CLOSED_LOOP_STATE["n_stuck"] = int(n_stuck)
+
+                # Step-0 JEPA Retry: if a fast-schedule (cfg<=1.05) high-res (spatial grid > 320,
+                # i.e. 0.50MP / 1.0MP HD) run stayed stubbornly locked to <Video 1> at step 0
+                # (either jepa_in > jepa_out + 0.08 OR >= 50% of active tubelets stuck, with healthy
+                # motion >= 0.15), re-evaluate step 0 ONCE with appearance-block K/V softening
+                # (blocks 16..38) before the sampler locks in the un-swapped identity. Zero cost on
+                # normal 0.25MP / 10s videos and easy HD close-ups!
+                n_spatial = int(where.shape[1] * where.shape[2]) if (where is not None and where.ndim == 3) else 0
+                is_stuck_step0 = ((mean_in - mean_out) >= 0.08) or (n_act > 0 and n_stuck >= max(2, n_act // 2))
+                if (
+                    n == 0
+                    and not self._retried_step0
+                    and n_spatial > 320
+                    and float(cfg) <= 1.05
+                    and is_stuck_step0
+                    and motion_sim >= 0.15
+                ):
+                    self._retried_step0 = True
+                    print(
+                        f"[TARA-H3 JEPAGuider] step 0 stuck on <Video 1> "
+                        f"(jepa_in={mean_in:.3f} > jepa_out={mean_out:.3f}, motion={motion_sim:.3f}) "
+                        f"-> retrying step 0 once with appearance-block softening",
+                        flush=True,
+                    )
+                    JEPA_CLOSED_LOOP_STATE["retry_step0_kv"] = True
+                    try:
+                        denoised = super().predict_noise(x, timestep, model_options=model_options, seed=seed)
+                    finally:
+                        JEPA_CLOSED_LOOP_STATE["retry_step0_kv"] = False
+                    return denoised
 
                 # Feed clean per-frame mass_log adjustment to LFH3LocalMassControl for step n+1
                 if n_stuck > 0 and where.ndim == 3:

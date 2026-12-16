@@ -98,3 +98,85 @@ def test_shot_starts_never_isolates_opening_iframe():
     assert starts[0] == 0
     assert 1 not in starts, f"Degenerate 0-0 opening shot detected: {starts}"
     assert len(starts) == 2 and starts[1] >= 2
+
+
+def test_local_spatial_v_blur_preserves_background_and_k():
+    from types import SimpleNamespace
+    from tara_h3 import minimax_h3_temporal_fast as fast
+    from tara_h3.minimax_h3_universal_swap import _MASS_ST, _install_local_mass
+
+    _install_local_mass()
+    T_f, h_f, w_f = 2, 4, 4
+    N_src = T_f * h_f * w_f
+    # Sequence: [text(4), source(32), target(32)]
+    sa, sb, ta, tb = 4, 4 + N_src, 4 + N_src, 4 + 2 * N_src
+    L = tb
+    torch.manual_seed(0)
+    q = torch.randn(1, 2, L, 8)
+    k = torch.randn(1, 2, L, 8)
+    v = torch.randn(1, 2, L, 8)
+    # Give background huge magnitude so any bleed into foreground would be obvious
+    w3 = torch.zeros((T_f, h_f, w_f))
+    w3[:, 1:3, 1:3] = 1.0
+    bg_mask = (w3.flatten() < 0.5)
+    v[:, :, sa:sb][:, :, bg_mask] = 1000.0
+    v[:, :, sa:sb][:, :, ~bg_mask] = 1.0
+
+    captured = {}
+
+    def fake_flash(qq, kk, vv):
+        return torch.zeros_like(qq), torch.zeros(qq.shape[:3])
+
+    plan = SimpleNamespace(
+        source_start=sa,
+        source_stop=sb,
+        target_start=ta,
+        target_stop=tb,
+        frames=T_f,
+        source_frame_rows=h_f * w_f,
+        target_frame_rows=h_f * w_f,
+        cap=0.0,
+        corrections=[],
+        mass_log=0.0,
+        preserve_mass=False,
+    )
+
+    orig_prev = fast.attention
+    # Call our installed wrapper at block 24 (inside 24..40) with v_blur_k=3, kv_val=0.5, kv_key=1.0
+    _MASS_ST["ctrl"] = {
+        "on": True,
+        "w": w3.flatten(),
+        "w3_shape": (T_f, h_f, w_f),
+        "delta_log": 0.0,
+        "kv_key": 1.0,
+        "kv_val": 0.5,
+        "v_blur_k": 3,
+        "kv_b0": 24,
+        "kv_b1": 40,
+        "pic_boost": 0.0,
+        "img_spans": [],
+        "text_boost": 0.0,
+        "text_span": None,
+        "ref_key_masks": [],
+        "first_block": 0,
+        "last_block": 49,
+        "block": 24,
+        "calls": 0,
+    }
+    def spy_flash(qq, kk, vv):
+        captured["k"] = kk.clone()
+        captured["v"] = vv.clone()
+        return fake_flash(qq, kk, vv)
+
+    try:
+        fast.attention(q, k, v, plan, flash=spy_flash)
+    finally:
+        _MASS_ST["ctrl"] = None
+
+    assert torch.equal(captured["k"], k), "Post-RoPE K must stay 100% untouched during V-blur"
+    v_src = captured["v"][:, :, sa:sb]
+    assert torch.equal(v_src[:, :, bg_mask], v[:, :, sa:sb][:, :, bg_mask]), "Background V must stay untouched"
+    assert torch.allclose(v_src[:, :, ~bg_mask], torch.ones_like(v_src[:, :, ~bg_mask]), atol=1e-4), (
+        "Background magnitude must never bleed into normalized masked foreground V-blur"
+    )
+    assert orig_prev is not None

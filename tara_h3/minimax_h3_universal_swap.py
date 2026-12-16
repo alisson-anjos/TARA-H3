@@ -712,39 +712,59 @@ def _install_local_mass():
         plan.preserve_mass = True
         k_keep = float(c.get("kv_key", 1.0))
         v_keep = float(c.get("kv_val", 1.0))
+        v_blur_k = int(c.get("v_blur_k", 0))
+        kv_b0 = int(c.get("kv_b0", 24))
+        kv_b1 = int(c.get("kv_b1", 40))
         k0, v0 = k, v
         kv_softened = False
-        # Apply V-only appearance softening ONLY in late appearance DiT blocks (24..42),
-        # leaving early/mid geometry & facial-expression blocks (0..23) 100% sharp and
-        # NEVER mean-pooling post-RoPE K (which cancels RoPE phases and collapses native_lse!).
-        if (k_keep < 0.999 or v_keep < 0.999) and (24 <= idx <= 42) and bool((w >= 0.5).any().item()):
+        # Appearance-block filter on <Video 1> inside where == 1:
+        #   - Stage 1 (default): gentle local spatial V-blur (K=1.0 untouched) in late blocks (24..40),
+        #     preserving exact eyebrows/lip closure/gaze while loosening <Video 1> identity texture.
+        #   - Stage 2 (JEPA-escalated ONLY when step 0 is still stuck on <Video 1> with healthy motion):
+        #     stronger per-frame K/V softening in blocks (16..38) to break stubborn HD identity locks.
+        if (k_keep < 0.999 or v_keep < 0.999) and (kv_b0 <= idx <= kv_b1) and bool((w >= 0.5).any().item()):
             sa, sb = plan.source_start, plan.source_stop
             if sb - sa == w.numel():
-                k = k.clone()
-                v = v.clone()
-                T_f, R_f = plan.frames, plan.source_frame_rows
-                if T_f * R_f == w.numel():
-                    ks = k0[:, :, sa:sb].float().view(k0.shape[0], k0.shape[1], T_f, R_f, -1)
-                    vs = v0[:, :, sa:sb].float().view(v0.shape[0], v0.shape[1], T_f, R_f, -1)
-                    m_w = (w >= 0.5).float().view(1, 1, T_f, R_f, 1)
-                    denom = m_w.sum(dim=3, keepdim=True).clamp(min=1.0)
-                    if k_keep < 0.999:
-                        k_mean = (ks * m_w).sum(dim=3, keepdim=True) / denom
-                        k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).reshape_as(k0[:, :, sa:sb]).to(k.dtype)
-                    if v_keep < 0.999:
-                        v_mean = (vs * m_w).sum(dim=3, keepdim=True) / denom
-                        v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).reshape_as(v0[:, :, sa:sb]).to(v.dtype)
+                if k_keep < 0.999:
+                    k = k.clone()
+                if v_keep < 0.999:
+                    v = v.clone()
+                w3_shape = c.get("w3_shape")
+                if k_keep >= 0.999 and v_blur_k >= 3 and w3_shape is not None and (w3_shape[0] * w3_shape[1] * w3_shape[2] == w.numel()):
+                    T_f, h_f, w_f = w3_shape
+                    B_q, H_q, _, D_q = v0.shape
+                    vs = v0[:, :, sa:sb].reshape(B_q * H_q * T_f, h_f, w_f, D_q).permute(0, 3, 1, 2)
+                    m_hw = (w >= 0.5).to(v0.dtype).view(1, 1, T_f, h_f, w_f).expand(B_q, H_q, T_f, h_f, w_f).reshape(B_q * H_q * T_f, 1, h_f, w_f)
+                    pad = v_blur_k // 2
+                    num = F.avg_pool2d(vs * m_hw, kernel_size=v_blur_k, stride=1, padding=pad)
+                    den = F.avg_pool2d(m_hw, kernel_size=v_blur_k, stride=1, padding=pad).clamp(min=1e-4)
+                    v_local = num / den
+                    v_out = vs + (1.0 - v_keep) * m_hw * (v_local - vs)
+                    v[:, :, sa:sb] = v_out.permute(0, 2, 3, 1).reshape_as(v0[:, :, sa:sb])
                 else:
-                    ks = k0[:, :, sa:sb].float()
-                    vs = v0[:, :, sa:sb].float()
-                    m_w = (w >= 0.5).float().view(1, 1, -1, 1)
-                    denom = m_w.sum(dim=2, keepdim=True).clamp(min=1.0)
-                    if k_keep < 0.999:
-                        k_mean = (ks * m_w).sum(dim=2, keepdim=True) / denom
-                        k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).to(k.dtype)
-                    if v_keep < 0.999:
-                        v_mean = (vs * m_w).sum(dim=2, keepdim=True) / denom
-                        v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).to(v.dtype)
+                    T_f, R_f = plan.frames, plan.source_frame_rows
+                    if T_f * R_f == w.numel():
+                        m_w = (w >= 0.5).float().view(1, 1, T_f, R_f, 1)
+                        denom = m_w.sum(dim=3, keepdim=True).clamp(min=1.0)
+                        if k_keep < 0.999:
+                            ks = k0[:, :, sa:sb].float().view(k0.shape[0], k0.shape[1], T_f, R_f, -1)
+                            k_mean = (ks * m_w).sum(dim=3, keepdim=True) / denom
+                            k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).reshape_as(k0[:, :, sa:sb]).to(k.dtype)
+                        if v_keep < 0.999:
+                            vs = v0[:, :, sa:sb].float().view(v0.shape[0], v0.shape[1], T_f, R_f, -1)
+                            v_mean = (vs * m_w).sum(dim=3, keepdim=True) / denom
+                            v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).reshape_as(v0[:, :, sa:sb]).to(v.dtype)
+                    else:
+                        m_w = (w >= 0.5).float().view(1, 1, -1, 1)
+                        denom = m_w.sum(dim=2, keepdim=True).clamp(min=1.0)
+                        if k_keep < 0.999:
+                            ks = k0[:, :, sa:sb].float()
+                            k_mean = (ks * m_w).sum(dim=2, keepdim=True) / denom
+                            k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).to(k.dtype)
+                        if v_keep < 0.999:
+                            vs = v0[:, :, sa:sb].float()
+                            v_mean = (vs * m_w).sum(dim=2, keepdim=True) / denom
+                            v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).to(v.dtype)
                 kv_softened = True
         biases = list(kw.get("reference_biases") or [])
         if c.get("pic_boost", 0.0) > 0.0 and c.get("img_spans"):
@@ -1010,17 +1030,26 @@ class LFH3LocalMassControl:
             eff_sg = 1.65
 
         w = where.flatten().float()
+        w3_shape = tuple(int(x) for x in w3.shape) if w3.ndim == 3 else None
         n_vid_tokens = int(w.numel())
+        n_frames_lat = int(w3_shape[0]) if w3_shape is not None else 42
         token_scale = 1.0
         auto_kv_key = 1.0
         auto_kv_val = 1.0
+        auto_v_blur_k = 0
         auto_text_boost = 0.0
-        if auto_scale and n_vid_tokens > 10584:
-            # Softmax mass on <Video 1> grows with video token count while <Picture 1>
-            # stays constant; normalize eff_mass so 10-15s clips keep the same
-            # <Video 1> vs <Picture 1> attention ratio as the calibrated 0.25 MP / 6s baseline.
-            token_scale = 10584.0 / float(n_vid_tokens)
+        if auto_scale and n_frames_lat > 44:
+            # Temporal duration scaling (e.g. 10-15s clips with 72+ latent frames):
+            # normalize eff_mass by frame count so long videos keep the same <Video 1> vs
+            # <Picture 1> attention ratio as 6s (42 latent frames) WITHOUT over-crushing
+            # short 0.50MP+ HD close-ups into static I2V mode.
+            token_scale = 42.0 / float(n_frames_lat)
             eff_mass = max(0.02, round(eff_mass * token_scale, 4))
+        if auto_scale and is_large_hero and cov >= 0.35:
+            # Stage 1: gentle 3x3 local spatial V-blur in late appearance blocks (24..40),
+            # keeping early/mid geometry & expression blocks (0..23) and post-RoPE K 100% sharp.
+            auto_v_blur_k = 3
+            auto_kv_val = 0.70
         delta_log_scalar = math.log(max(1e-4, eff_mass))
         if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
             is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
@@ -1035,10 +1064,10 @@ class LFH3LocalMassControl:
             and float(per_frame_cov[active_frames].max().item()) >= 0.50
             and float(per_frame_cov[active_frames].min().item()) <= 0.25
         ):
-            # Per-frame area scaling: keep gentle eff_mass (0.55-0.65) on close-up frames
-            # while dropping to strong suppression (~0.12) on wide/action frames (e.g. backflips)
-            # so the swapped character never reverts when moving far from camera.
-            wide_mass = max(0.02, min(float(inside_mass), 0.12) * token_scale)
+            # Per-frame area scaling: keep gentle eff_mass (0.45-0.65) on close-up frames
+            # while dropping to strong suppression (0.04) on wide/action frames (e.g. backflips)
+            # so the swapped character never reverts when moving far from camera or flipping mid-air.
+            wide_mass = max(0.02, min(float(inside_mass), 0.04) * token_scale)
             t_f = ((per_frame_cov - 0.25) / 0.25).clamp(0.0, 1.0)
             per_frame_mass = wide_mass + t_f * (eff_mass - wide_mass)
             per_frame_dl = torch.log(per_frame_mass.clamp(min=1e-4)).view(-1, 1, 1).expand_as(w3).reshape(-1)
@@ -1065,6 +1094,7 @@ class LFH3LocalMassControl:
             "ref_key_masks": None,
             "slow_schedule": False,
             "s0": None,
+            "hd_kv_active": False,
         }
 
         def _compute_ref_image_fg_mask(img_latent, h_i: int, w_i: int) -> torch.Tensor | None:
@@ -1115,6 +1145,15 @@ class LFH3LocalMassControl:
                 z_tensor = z_tensor.unbind()[0]
             elif hasattr(z_tensor, "tensors"):
                 z_tensor = z_tensor.tensors[0]
+            elif torch.is_tensor(z_tensor) and z_tensor.ndim < 5:
+                latent_shapes = getattr(getattr(m, "model", None), "latent_shapes", None)
+                if latent_shapes and len(latent_shapes) > 1:
+                    try:
+                        import comfy.utils  # type: ignore
+
+                        z_tensor = comfy.utils.unpack_latents(z_tensor, latent_shapes)[0]
+                    except Exception:
+                        return None
             if not torch.is_tensor(z_tensor) or z_tensor.ndim != 5:
                 return None
             # [B, C, T, 2*h, 2*w] -> [C, T, h, w] normalized along channel dim
@@ -1124,18 +1163,33 @@ class LFH3LocalMassControl:
         def wrapper(fn, args):
             n = step(args)
             sigma = float(args["timestep"].flatten()[0])
-            if n == 0:
+            from .h3_jepa_guider import JEPA_CLOSED_LOOP_STATE
+
+            is_step0_retry = bool(n == 0 and JEPA_CLOSED_LOOP_STATE.get("retry_step0_kv", False))
+            if n == 0 and not is_step0_retry:
                 fb_state["ref_norm"] = None
                 fb_state["dl_override"] = None
                 fb_state["override_on"] = False
                 fb_state["ref_key_masks"] = None
                 fb_state["slow_schedule"] = False
                 fb_state["s0"] = sigma
+                fb_state["hd_kv_active"] = False
+                JEPA_CLOSED_LOOP_STATE["active"] = False
+                JEPA_CLOSED_LOOP_STATE["dl_per_token"] = None
+                JEPA_CLOSED_LOOP_STATE["seen"] = False
+                JEPA_CLOSED_LOOP_STATE["mean_in"] = 0.0
+                JEPA_CLOSED_LOOP_STATE["mean_out"] = 0.0
+                JEPA_CLOSED_LOOP_STATE["motion"] = 0.0
+                JEPA_CLOSED_LOOP_STATE["n_stuck"] = 0
+                JEPA_CLOSED_LOOP_STATE["retry_step0_kv"] = False
+            elif is_step0_retry:
+                fb_state["hd_kv_active"] = True
             elif n == 1 and auto_scale:
                 # Detect multi-step gentle schedules (e.g. DMAD 8-step euler+beta or Base 20-step
                 # euler+simple where step 1 sigma is still >= 0.985, vs 6-step Pika Flex lcm at 0.973).
                 if sigma >= 0.985:
                     fb_state["slow_schedule"] = True
+                    fb_state["hd_kv_active"] = False
                     print(
                         f"[TARA-H3 LocalMass] detected multi-step schedule (step 1 sigma={sigma:.3f}); "
                         f"switching auto_scale to sigma-based gating",
@@ -1155,7 +1209,11 @@ class LFH3LocalMassControl:
             img_spans = []
             lay = payload.get("layout")
             refs = payload.get("refs") or []
-            need_img_spans = float(pic_boost) > 0.0 or (bool(mask_ref_bg) and fb_state["ref_key_masks"] is None)
+            need_img_spans = (
+                float(pic_boost) > 0.0
+                or bool(fb_state["hd_kv_active"])
+                or (bool(mask_ref_bg) and fb_state["ref_key_masks"] is None)
+            )
             if need_img_spans and lay is not None and refs:
                 cursor = next((s[1] for s in lay.segments if s[2] == "text"), 0)
                 built_rkm = []
@@ -1184,19 +1242,9 @@ class LFH3LocalMassControl:
                 if bool(mask_ref_bg) and fb_state["ref_key_masks"] is None:
                     fb_state["ref_key_masks"] = built_rkm
 
-            from .h3_jepa_guider import JEPA_CLOSED_LOOP_STATE
-
-            if n == 0:
-                JEPA_CLOSED_LOOP_STATE["active"] = False
-                JEPA_CLOSED_LOOP_STATE["dl_per_token"] = None
-                JEPA_CLOSED_LOOP_STATE["seen"] = False
-                JEPA_CLOSED_LOOP_STATE["mean_in"] = 0.0
-                JEPA_CLOSED_LOOP_STATE["mean_out"] = 0.0
-                JEPA_CLOSED_LOOP_STATE["n_stuck"] = 0
-
             if fb_state["slow_schedule"] and auto_scale:
-                step_in_range = (sigma >= 0.85) if is_large_hero else (sigma >= 0.25)
-                base_dl = math.log(max(1e-4, min(eff_mass, 0.08))) if is_large_hero else dl_early
+                step_in_range = (sigma >= 0.88) if is_large_hero else (sigma >= 0.25)
+                base_dl = math.log(max(1e-4, min(eff_mass, 0.10))) if is_large_hero else dl_early
                 cur_eff_sg = 1.0
             else:
                 step_in_range = lo <= n <= eff_hi
@@ -1234,27 +1282,66 @@ class LFH3LocalMassControl:
             if lay is not None and auto_text_boost > 0.0:
                 text_span = next(((s[0], s[1]) for s in lay.segments if s[2] == "text"), None)
 
-            # V-only appearance softening in late blocks (24..42); escalate only when JEPA Guider
-            # detects actual foreground sticking (n_stuck > 0 or mean_in - mean_out >= 0.14).
+            # Stage 1: gentle 3x3 local spatial V-blur in late blocks (24..40) on step 0..eff_hi.
+            # Stage 2 (JEPA Step-0 Retry): if JEPA Guider detected that Step 0 clung to <Video 1>
+            # with healthy motion (jepa_in > jepa_out + 0.08 and motion >= 0.15), it re-evaluates
+            # Step 0 ONCE with fb_state["hd_kv_active"] = True -> appearance-block K/V softening
+            # (blocks 16..38, 0.50/0.43) + normalized HD mass on steps 0-1, breaking stubborn HD
+            # identity locks (e.g. Will Smith 0.50MP/1.0MP) without ever touching easy close-ups!
             cur_kv_k = 1.0
             cur_kv_v = 1.0
-            if step_in_range and auto_kv_val < 0.999:
-                m_in = float(JEPA_CLOSED_LOOP_STATE.get("mean_in", 0.0))
-                m_out = float(JEPA_CLOSED_LOOP_STATE.get("mean_out", 0.0))
-                escalate = (
-                    n > lo
-                    and JEPA_CLOSED_LOOP_STATE.get("seen", False)
-                    and (int(JEPA_CLOSED_LOOP_STATE.get("n_stuck", 0)) > 0 or (m_in - m_out) >= 0.14)
-                )
-                cur_kv_v = auto_kv_val if escalate else max(auto_kv_val, 0.65)
+            cur_v_blur_k = 0
+            cur_kv_b0, cur_kv_b1 = 24, 40
+            cur_pic_boost = float(pic_boost) if step_in_range else 0.0
+            n_spatial = int(w3_shape[1] * w3_shape[2]) if w3_shape is not None else 252
+            if auto_scale and not fb_state["slow_schedule"]:
+                retry_hi = (lo + 1) if is_large_hero else (lo + 3)
+                if fb_state["hd_kv_active"] and n <= retry_hi and n_spatial > 320:
+                    if not is_large_hero:
+                        # Non-person HD objects (cans, logos, products): strong appearance
+                        # erasure across blocks 6..42 + Picture boost inside where == 1.
+                        cur_kv_k = 0.25
+                        cur_kv_v = 0.20
+                        cur_kv_b0, cur_kv_b1 = 6, 42
+                        cur_pic_boost = max(cur_pic_boost, 1.5)
+                    elif n_spatial >= 700:
+                        # 1.0 MP+ native HD heroes: scale softening & blocks for ~4x spatial tokens
+                        cur_kv_k = 0.30
+                        cur_kv_v = 0.25
+                        cur_kv_b0, cur_kv_b1 = 12, 40
+                        cur_pic_boost = max(cur_pic_boost, 0.75)
+                    else:
+                        # 0.50 MP native HD heroes: proven 1000/10 sweet spot (blocks 16..38)
+                        cur_kv_k = 0.50
+                        cur_kv_v = 0.43
+                        cur_kv_b0, cur_kv_b1 = 16, 38
+                    cur_v_blur_k = 0
+                    if is_large_hero and n_vid_tokens > 10584:
+                        hd_mass = max(0.15, round(eff_mass * (10584.0 / float(n_vid_tokens)), 4))
+                        cur_dl = math.log(hd_mass)
+                    mass_active = True
+                    is_on = True
+                    print(
+                        f"[TARA-H3 LocalMass] step {n}: JEPA Step-0 Retry appearance softening active "
+                        f"(kv={cur_kv_k:.2f}/{cur_kv_v:.2f} blocks {cur_kv_b0}..{cur_kv_b1}, "
+                        f"pic_boost={cur_pic_boost:.2f}, large_hero={is_large_hero})",
+                        flush=True,
+                    )
+                elif is_large_hero and step_in_range and auto_kv_val < 0.999:
+                    cur_kv_v = auto_kv_val
+                    cur_v_blur_k = auto_v_blur_k
 
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,
                 "w": w,
+                "w3_shape": w3_shape,
                 "delta_log": cur_dl if mass_active else 0.0,
                 "kv_key": cur_kv_k,
                 "kv_val": cur_kv_v,
-                "pic_boost": float(pic_boost) if step_in_range else 0.0,
+                "v_blur_k": cur_v_blur_k,
+                "kv_b0": cur_kv_b0,
+                "kv_b1": cur_kv_b1,
+                "pic_boost": cur_pic_boost,
                 "img_spans": img_spans,
                 "text_boost": auto_text_boost if step_in_range else 0.0,
                 "text_span": text_span,
@@ -1272,7 +1359,7 @@ class LFH3LocalMassControl:
                     print(
                         f"[TARA-H3 LocalMass] step {n}: calls={c['calls']}, "
                         f"eff_mass={eff_mass} (base={inside_mass}, tok_scale={token_scale:.2f}, "
-                        f"kv={auto_kv_key:.2f}/{auto_kv_val:.2f}, txt_boost={auto_text_boost:.2f}, "
+                        f"v_blur={cur_v_blur_k}x{cur_v_blur_k}@{cur_kv_v:.2f}, txt_boost={auto_text_boost:.2f}, "
                         f"auto_scale={auto_scale}, large_hero={is_large_hero}, cov={cov*100:.1f}%, steps={lo}-{eff_hi}, "
                         f"adaptive_fb={adaptive_feedback}), "
                         f"eff_sg={cur_eff_sg if not tara_sg_active else 1.0} (sigma>={sg_sigma_min}), "
