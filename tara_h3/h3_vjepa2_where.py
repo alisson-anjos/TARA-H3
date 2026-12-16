@@ -251,18 +251,35 @@ def detect_latent_shot_ids(
     *,
     cut_threshold: float = 22.0,
 ) -> list[int]:
-    """Assign each H3 latent frame ``t in [0, T)`` a contiguous integer shot ID."""
+    """Assign each H3 latent frame ``t in [0, T)`` a contiguous integer shot ID.
+
+    Detects true scene cuts on consecutive pixel frames using isolated-peak detection
+    (prevents fast action / backflips / camera pans from shredding a continuous shot
+    into dozens of 1-frame fake shots).
+    """
     N = len(pil_frames)
     if T <= 0 or N == 0:
         return []
-    thumbs = [
-        np.asarray(pil_frames[latent_to_pixel_frame(t, N)].resize((64, 64)), dtype=np.float32)
-        for t in range(T)
-    ]
-    shot_ids = [0]
+    if N < 3:
+        return [0] * T
+    px_thumbs = [np.asarray(im.resize((64, 64)), dtype=np.float32) for im in pil_frames]
+    diffs = [0.0] + [float(np.abs(px_thumbs[i] - px_thumbs[i - 1]).mean()) for i in range(1, N)]
+    med = float(np.median(diffs[1:])) if N > 1 else 0.0
+    thr = max(float(cut_threshold), med * 3.0)
+    cut_latents: set[int] = set()
+    last_cut = -2
+    for i in range(1, N):
+        prev_d = diffs[i - 1]
+        next_d = diffs[i + 1] if i + 1 < N else 0.0
+        if diffs[i] > thr and diffs[i] > 2.0 * max(prev_d, next_d):
+            lt = latent_of(i)
+            if 2 <= lt <= T - 2 and lt - last_cut >= 2:
+                cut_latents.add(lt)
+                last_cut = lt
+    shot_ids = []
     cur = 0
-    for t in range(1, T):
-        if float(np.abs(thumbs[t] - thumbs[t - 1]).mean()) > cut_threshold:
+    for t in range(T):
+        if t in cut_latents:
             cur += 1
         shot_ids.append(cur)
     return shot_ids
@@ -477,6 +494,7 @@ def fuse_owlv2_vjepa2_where_map(
     macro_frames = 0
     if pil_frames is not None and len(pil_frames) > 0 and any(owl_active):
         obj_hists = []
+        bg_hists = []
         for t in range(T):
             if owl_active[t]:
                 bm = (owl_map[t] >= frame_owl_thr[t]).numpy()
@@ -485,14 +503,23 @@ def fuse_owlv2_vjepa2_where_map(
                     im_arr = np.asarray(pil_frames[px].resize((w * 4, h * 4)))
                     bm_up = np.repeat(np.repeat(bm, 4, axis=0), 4, axis=1)
                     obj_hists.append(_rgb_hist(im_arr[bm_up]))
+                    if (~bm_up).any():
+                        bg_hists.append(_rgb_hist(im_arr[~bm_up]))
         if obj_hists:
             obj_h = np.mean(obj_hists, axis=0)
             obj_h /= float(np.linalg.norm(obj_h)) + 1e-6
+            bg_h = None
+            if bg_hists:
+                bg_h = np.mean(bg_hists, axis=0)
+                bg_h /= float(np.linalg.norm(bg_h)) + 1e-6
             for t in range(T):
                 if not final[t].any():
                     px = latent_to_pixel_frame(t, num_frames)
                     f_arr = np.asarray(pil_frames[px].resize((64, 64)))
-                    if float(np.dot(_rgb_hist(f_arr), obj_h)) >= macro_hist_threshold:
+                    fh = _rgb_hist(f_arr)
+                    obj_sim = float(np.dot(fh, obj_h))
+                    bg_sim = float(np.dot(fh, bg_h)) if bg_h is not None else 0.0
+                    if obj_sim >= macro_hist_threshold and (bg_h is None or obj_sim > bg_sim + 0.12):
                         final[t] = 1.0
                         macro_frames += 1
 

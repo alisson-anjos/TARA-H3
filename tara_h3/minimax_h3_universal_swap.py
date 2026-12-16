@@ -714,10 +714,10 @@ def _install_local_mass():
         v_keep = float(c.get("kv_val", 1.0))
         k0, v0 = k, v
         kv_softened = False
-        # Apply K/V identity softening ONLY in mid/appearance DiT blocks (16..38),
-        # leaving early geometry/motion blocks (0..15) 100% untouched so mouth closure,
-        # lip-sync, eyebrows, and shot framing never drift!
-        if (k_keep < 0.999 or v_keep < 0.999) and (16 <= idx <= 38) and bool((w >= 0.5).any().item()):
+        # Apply V-only appearance softening ONLY in late appearance DiT blocks (24..42),
+        # leaving early/mid geometry & facial-expression blocks (0..23) 100% sharp and
+        # NEVER mean-pooling post-RoPE K (which cancels RoPE phases and collapses native_lse!).
+        if (k_keep < 0.999 or v_keep < 0.999) and (24 <= idx <= 42) and bool((w >= 0.5).any().item()):
             sa, sb = plan.source_start, plan.source_stop
             if sb - sa == w.numel():
                 k = k.clone()
@@ -1005,30 +1005,21 @@ class LFH3LocalMassControl:
             eff_mass = round(eff_mass + t_cov * (0.65 - eff_mass), 3)
             if cov >= 0.45:
                 eff_hi = min(hi, lo + 1)
-        if auto_scale and is_person and cov >= 0.45 and eff_sg <= 1.001:
+        if auto_scale and is_person and cov >= 0.35 and eff_sg <= 1.001:
             eff_sg = 1.65
 
         w = where.flatten().float()
         n_vid_tokens = int(w.numel())
-        frame_tokens = int(w3.shape[1] * w3.shape[2]) if w3.ndim == 3 else 252
         token_scale = 1.0
         auto_kv_key = 1.0
         auto_kv_val = 1.0
         auto_text_boost = 0.0
         if auto_scale and n_vid_tokens > 10584:
             # Softmax mass on <Video 1> grows with video token count while <Picture 1>
-            # stays constant; normalize eff_mass so 10-15s and 0.50+ MP clips keep the
-            # same <Video 1> vs <Picture 1> attention ratio as the 0.25 MP / 6s baseline.
+            # stays constant; normalize eff_mass so 10-15s clips keep the same
+            # <Video 1> vs <Picture 1> attention ratio as the calibrated 0.25 MP / 6s baseline.
             token_scale = 10584.0 / float(n_vid_tokens)
             eff_mass = max(0.02, round(eff_mass * token_scale, 4))
-        if auto_scale and frame_tokens > 280:
-            # High-resolution spatial tokens (>0.25 MP, e.g. 0.50 MP = 493, 1.0 MP = 966 tokens/frame)
-            # create sharper Q*K_video spikes inside <Video 1>. Soften K/V per-frame ONLY in mid
-            # appearance blocks (16..38) while leaving geometry/motion blocks (0..15) 100% untouched
-            # so mouth closure, lip-sync, and facial micro-expressions stay locked to <Video 1>!
-            res_ratio = float(frame_tokens) / 252.0
-            auto_kv_key = max(0.45, round(1.0 - 0.75 * math.log(res_ratio), 3))
-            auto_kv_val = max(0.35, round(1.0 - 0.85 * math.log(res_ratio), 3))
         delta_log_scalar = math.log(max(1e-4, eff_mass))
         if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
             is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
@@ -1203,7 +1194,6 @@ class LFH3LocalMassControl:
             jepa_override = bool(
                 JEPA_CLOSED_LOOP_STATE.get("active")
                 and JEPA_CLOSED_LOOP_STATE.get("dl_per_token") is not None
-                and (not is_person or fb_state["slow_schedule"])
             )
             fb_override = bool(fb_state["override_on"] and fb_state["dl_override"] is not None)
 
@@ -1232,27 +1222,19 @@ class LFH3LocalMassControl:
             if lay is not None and auto_text_boost > 0.0:
                 text_span = next(((s[0], s[1]) for s in lay.segments if s[2] == "text"), None)
 
-            # On Step 0 at 0.50+ MP, apply moderate K/V softening in appearance blocks (16..38)
-            # so identity swaps cleanly without losing mouth/eyebrow motion; on Step 1+, if JEPA
-            # Guider reports a clinging face (n_stuck > 0 or mean_in >= 0.40), escalate to stronger
-            # K/V softening (auto_kv_key / auto_kv_val) to guarantee full release.
+            # V-only appearance softening in late blocks (24..42); escalate only when JEPA Guider
+            # detects actual foreground sticking (n_stuck > 0 or mean_in - mean_out >= 0.14).
             cur_kv_k = 1.0
             cur_kv_v = 1.0
-            if step_in_range and (auto_kv_key < 0.999 or auto_kv_val < 0.999):
+            if step_in_range and auto_kv_val < 0.999:
+                m_in = float(JEPA_CLOSED_LOOP_STATE.get("mean_in", 0.0))
+                m_out = float(JEPA_CLOSED_LOOP_STATE.get("mean_out", 0.0))
                 escalate = (
                     n > lo
                     and JEPA_CLOSED_LOOP_STATE.get("seen", False)
-                    and (
-                        int(JEPA_CLOSED_LOOP_STATE.get("n_stuck", 0)) > 0
-                        or float(JEPA_CLOSED_LOOP_STATE.get("mean_in", 0.0)) >= 0.40
-                    )
+                    and (int(JEPA_CLOSED_LOOP_STATE.get("n_stuck", 0)) > 0 or (m_in - m_out) >= 0.14)
                 )
-                if escalate:
-                    cur_kv_k = auto_kv_key
-                    cur_kv_v = auto_kv_val
-                else:
-                    cur_kv_k = max(auto_kv_key, 0.65)
-                    cur_kv_v = max(auto_kv_val, 0.65)
+                cur_kv_v = auto_kv_val if escalate else max(auto_kv_val, 0.65)
 
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,

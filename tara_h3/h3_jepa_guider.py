@@ -306,6 +306,7 @@ def _build_jepa_guider_instance(
                 # Always publish live JEPA similarity telemetry for on-demand HD K/V softening
                 JEPA_CLOSED_LOOP_STATE["seen"] = True
                 JEPA_CLOSED_LOOP_STATE["mean_in"] = float(mean_in)
+                JEPA_CLOSED_LOOP_STATE["mean_out"] = float(mean_out)
                 JEPA_CLOSED_LOOP_STATE["n_stuck"] = int(n_stuck)
 
                 # Feed clean per-frame mass_log adjustment to LFH3LocalMassControl for step n+1
