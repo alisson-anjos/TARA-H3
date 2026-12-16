@@ -523,8 +523,8 @@ class LFH3AutoTimedPrompt:
     """
 
     DESCRIPTION = (
-        "Automatically builds MiniMax-H3's native timed edit prompt (object_swap / character_swap) "
-        "from (source, replacement) and active/inactive/macro spans in TARA_WHERE.\n\n"
+        "Automatically builds a timed MiniMax-H3 edit prompt from (source, replacement) "
+        "and active/inactive/macro spans in TARA_WHERE.\n\n"
         "Tips:\n"
         "• Inactive intervals automatically receive 'Keep the original shot unchanged' so cutaways stay intact.\n"
         "• Make sure num_frames is wired from TARAH3FitVideo 'length' and fps matches your source video."
@@ -634,7 +634,6 @@ class LFH3AutoTimedPrompt:
 
         if is_person:
             prompt = (
-                "character_swap:\n"
                 "subject_definitions:\n"
                 "<Video 1> supplies every shot, movement, background and transition.\n"
                 f"<Subject 1> is the {rep} from <Picture 1>.\n"
@@ -646,7 +645,6 @@ class LFH3AutoTimedPrompt:
             )
         else:
             prompt = (
-                "object_swap:\n"
                 "subject_definitions:\n"
                 "<Video 1> supplies every shot, movement, background and transition.\n"
                 f"<Subject 1> is the {rep} from <Picture 1>.\n"
