@@ -180,3 +180,12 @@ def test_local_spatial_v_blur_preserves_background_and_k():
         "Background magnitude must never bleed into normalized masked foreground V-blur"
     )
     assert orig_prev is not None
+
+
+def test_fill_mask_holes_closes_interior_gaps_without_touching_border():
+    m = torch.zeros((7, 7), dtype=torch.bool)
+    m[1:6, 1:6] = True
+    m[3, 3] = False  # enclosed interior hole (e.g. eye/face token)
+    filled = vw._fill_mask_holes(m)
+    assert bool(filled[3, 3].item()), "Enclosed interior hole must be filled"
+    assert not bool(filled[0, 0].item()) and not bool(filled[6, 6].item()), "Border background must stay False"

@@ -1051,11 +1051,7 @@ class LFH3LocalMassControl:
             auto_v_blur_k = 3
             auto_kv_val = 0.70
         delta_log_scalar = math.log(max(1e-4, eff_mass))
-        if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
-            is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
-            dl_early = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
-            dl_late = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
-        elif (
+        is_mixed_action_hero = bool(
             auto_scale
             and is_large_hero
             and per_frame_cov is not None
@@ -1063,16 +1059,26 @@ class LFH3LocalMassControl:
             and bool(active_frames.any())
             and float(per_frame_cov[active_frames].max().item()) >= 0.50
             and float(per_frame_cov[active_frames].min().item()) <= 0.25
-        ):
-            # Per-frame area scaling: keep gentle eff_mass (0.45-0.65) on close-up frames
-            # while dropping to strong suppression (0.04) on wide/action frames (e.g. backflips)
-            # so the swapped character never reverts when moving far from camera or flipping mid-air.
+        )
+        if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
+            is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
+            dl_early = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
+            dl_late = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
+        elif is_mixed_action_hero:
+            # Per-frame area scaling for mixed close-up + wide/action clips (e.g. backflips):
+            # keep gentle eff_mass on true close-up frames (cov >= 0.55) while dropping to
+            # strong suppression (0.04) across all wide/mid-air action frames (cov <= 0.40)
+            # so the swapped character never reverts mid-flip!
             wide_mass = max(0.02, min(float(inside_mass), 0.04) * token_scale)
-            t_f = ((per_frame_cov - 0.25) / 0.25).clamp(0.0, 1.0)
+            t_f = ((per_frame_cov - 0.40) / 0.15).clamp(0.0, 1.0)
             per_frame_mass = wide_mass + t_f * (eff_mass - wide_mass)
             per_frame_dl = torch.log(per_frame_mass.clamp(min=1e-4)).view(-1, 1, 1).expand_as(w3).reshape(-1)
             dl_early = per_frame_dl
             dl_late = per_frame_dl
+            # Extend action suppression through step 4 and soften V more strongly on action frames
+            eff_hi = max(eff_hi, 4)
+            auto_v_blur_k = 3
+            auto_kv_val = 0.45
         else:
             dl_early = delta_log_scalar
             dl_late = delta_log_scalar

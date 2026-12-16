@@ -320,7 +320,7 @@ def _build_jepa_guider_instance(
                 # (blocks 16..38) before the sampler locks in the un-swapped identity. Zero cost on
                 # normal 0.25MP / 10s videos and easy HD close-ups!
                 n_spatial = int(where.shape[1] * where.shape[2]) if (where is not None and where.ndim == 3) else 0
-                is_stuck_step0 = ((mean_in - mean_out) >= 0.08) or (n_act > 0 and n_stuck >= max(2, n_act // 2))
+                is_stuck_step0 = ((mean_in - mean_out) >= 0.08) or (n_stuck >= 1)
                 if (
                     n == 0
                     and not self._retried_step0

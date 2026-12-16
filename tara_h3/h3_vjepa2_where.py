@@ -293,6 +293,34 @@ def _rgb_hist(arr: np.ndarray) -> np.ndarray:
     return h / (float(np.linalg.norm(h)) + 1e-6)
 
 
+def _fill_mask_holes(mask_hw: torch.Tensor) -> torch.Tensor:
+    """Fill enclosed interior holes (False tokens unreachable from frame border)."""
+    if not mask_hw.any():
+        return mask_hw
+    h, w = int(mask_hw.shape[0]), int(mask_hw.shape[1])
+    grid = mask_hw.cpu().tolist()
+    visited = [[False] * w for _ in range(h)]
+    stack = []
+    for y in range(h):
+        for x in (0, w - 1):
+            if not grid[y][x] and not visited[y][x]:
+                visited[y][x] = True
+                stack.append((y, x))
+    for x in range(w):
+        for y in (0, h - 1):
+            if not grid[y][x] and not visited[y][x]:
+                visited[y][x] = True
+                stack.append((y, x))
+    while stack:
+        cy, cx = stack.pop()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not grid[ny][nx] and not visited[ny][nx]:
+                visited[ny][nx] = True
+                stack.append((ny, nx))
+    filled = [[not visited[y][x] for x in range(w)] for y in range(h)]
+    return torch.tensor(filled, dtype=torch.bool, device=mask_hw.device)
+
+
 def fuse_owlv2_vjepa2_where_map(
     owl_map: torch.Tensor,
     owl_scores: torch.Tensor,
@@ -430,7 +458,7 @@ def fuse_owlv2_vjepa2_where_map(
                     # (prevents eroding dark objects on dark backgrounds like black snack bags).
                     core_sep = float((fg_sim[cy0:cy1, cx0:cx1] - bg_sim[cy0:cy1, cx0:cx1]).mean().item())
                     if core_sep >= 0.15:
-                        refined = box_m & (fg_sim >= bg_sim - 0.02)
+                        refined = _fill_mask_holes(box_m & (fg_sim >= bg_sim - 0.02))
                         min_keep = max(4, int(0.30 * float(box_m.sum().item())))
                         m = refined if int(refined.sum().item()) >= min_keep else box_m
                     else:
