@@ -1005,7 +1005,8 @@ class LFH3LocalMassControl:
             eff_mass = round(eff_mass + t_cov * (0.65 - eff_mass), 3)
             if cov >= 0.45:
                 eff_hi = min(hi, lo + 1)
-        if auto_scale and is_person and cov >= 0.35 and eff_sg <= 1.001:
+        sg_cov_thr = 0.35 if src_clean else 0.45
+        if auto_scale and is_person and cov >= sg_cov_thr and eff_sg <= 1.001:
             eff_sg = 1.65
 
         w = where.flatten().float()
@@ -1025,7 +1026,15 @@ class LFH3LocalMassControl:
             is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
             dl_early = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
             dl_late = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
-        elif auto_scale and is_large_hero and per_frame_cov is not None and eff_mass > 0.15:
+        elif (
+            auto_scale
+            and is_large_hero
+            and per_frame_cov is not None
+            and eff_mass > 0.15
+            and bool(active_frames.any())
+            and float(per_frame_cov[active_frames].max().item()) >= 0.50
+            and float(per_frame_cov[active_frames].min().item()) <= 0.25
+        ):
             # Per-frame area scaling: keep gentle eff_mass (0.55-0.65) on close-up frames
             # while dropping to strong suppression (~0.12) on wide/action frames (e.g. backflips)
             # so the swapped character never reverts when moving far from camera.
@@ -1178,8 +1187,11 @@ class LFH3LocalMassControl:
             from .h3_jepa_guider import JEPA_CLOSED_LOOP_STATE
 
             if n == 0:
+                JEPA_CLOSED_LOOP_STATE["active"] = False
+                JEPA_CLOSED_LOOP_STATE["dl_per_token"] = None
                 JEPA_CLOSED_LOOP_STATE["seen"] = False
                 JEPA_CLOSED_LOOP_STATE["mean_in"] = 0.0
+                JEPA_CLOSED_LOOP_STATE["mean_out"] = 0.0
                 JEPA_CLOSED_LOOP_STATE["n_stuck"] = 0
 
             if fb_state["slow_schedule"] and auto_scale:
