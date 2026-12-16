@@ -225,3 +225,60 @@ def test_auto_timed_prompt_headers_for_person_vs_object():
     assert not object_prompt.startswith("object_swap:"), "Object swaps must start directly with subject_definitions:"
     assert object_prompt.startswith("subject_definitions:\n")
     assert "adapting shape and size naturally" in object_prompt
+
+
+def test_local_mass_supports_per_token_pic_boost_tensor():
+    from tara_h3.minimax_h3_universal_swap import _MASS_ST, _install_local_mass
+    from tara_h3 import minimax_h3_temporal_fast as fast
+
+    _install_local_mass()
+    T, h, w_g = 2, 2, 2
+    R = h * w_g
+    sa, sb = 4, 4 + T * R
+    ta, tb = sb, sb + T * R
+    S = tb
+    pos = torch.zeros((S, 3))
+    for t in range(T):
+        pos[sa + t * R : sa + (t + 1) * R, 0] = t * 40.0
+        pos[ta + t * R : ta + (t + 1) * R, 0] = t * 40.0
+    src = torch.zeros(S, dtype=torch.bool); src[sa:sb] = True
+    tgt = torch.zeros(S, dtype=torch.bool); tgt[ta:tb] = True
+    plan = fast.make_plan(pos, src, tgt, strength=2.0, window=0.2, falloff=0.25, cap=6.0)
+    q = torch.randn(1, 2, S, 16)
+    k = torch.randn(1, 2, S, 16)
+    v = torch.randn(1, 2, S, 16)
+
+    def fake_flash(qq, kk, vv):
+        scores = torch.matmul(qq, kk.transpose(-2, -1)) / (qq.shape[-1] ** 0.5)
+        lse = torch.logsumexp(scores, dim=-1)
+        out = torch.matmul(torch.softmax(scores, dim=-1), vv)
+        return out, lse
+
+    w_tok = torch.ones(T * R)
+    pb_tok = torch.cat([torch.zeros(R), torch.full((R,), 2.0)])
+    _MASS_ST["ctrl"] = {
+        "on": True,
+        "w": w_tok,
+        "w_soft": w_tok,
+        "w3_shape": (T, h, w_g),
+        "delta_log": -2.0,
+        "kv_key": 1.0,
+        "kv_val": 1.0,
+        "v_blur_k": 0,
+        "kv_b0": 24,
+        "kv_b1": 40,
+        "pic_boost": pb_tok,
+        "img_spans": [(0, 4)],
+        "text_boost": 0.0,
+        "text_span": None,
+        "ref_key_masks": [],
+        "first_block": 0,
+        "last_block": 49,
+        "block": 0,
+        "calls": 0,
+    }
+    try:
+        out = fast.attention(q, k, v, plan, flash=fake_flash)
+        assert out.shape == q.shape and torch.isfinite(out).all()
+    finally:
+        _MASS_ST["ctrl"] = None

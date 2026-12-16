@@ -2835,7 +2835,7 @@
       ],
       "title": "TARA-H3 Shot Isolation (cross=1.0 for single-shot)",
       "widgets_values": [
-        1.0
+        0.3
       ]
     },
     {

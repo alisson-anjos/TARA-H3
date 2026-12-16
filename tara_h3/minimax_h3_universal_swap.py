@@ -764,10 +764,16 @@ def _install_local_mass():
                             v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).to(v.dtype)
                 kv_softened = True
         biases = list(kw.get("reference_biases") or [])
-        if c.get("pic_boost", 0.0) > 0.0 and c.get("img_spans"):
-            gain = w_soft * float(c["pic_boost"])
-            for ia, ib in c["img_spans"]:
-                biases.append((ia, ib, gain))
+        pb = c.get("pic_boost", 0.0)
+        if c.get("img_spans"):
+            if torch.is_tensor(pb):
+                gain = w_soft * pb.to(k.device, torch.float32)
+                for ia, ib in c["img_spans"]:
+                    biases.append((ia, ib, gain))
+            elif float(pb) > 0.0:
+                gain = w_soft * float(pb)
+                for ia, ib in c["img_spans"]:
+                    biases.append((ia, ib, gain))
         if c.get("text_boost", 0.0) > 0.0 and c.get("text_span") is not None:
             ta_txt, tb_txt = c["text_span"]
             t_gain = torch.where(
@@ -1105,6 +1111,7 @@ class LFH3LocalMassControl:
         fb_state = {
             "ref_norm": None,
             "dl_override": None,
+            "pb_override": None,
             "override_on": False,
             "ref_key_masks": None,
             "slow_schedule": False,
@@ -1184,6 +1191,7 @@ class LFH3LocalMassControl:
             if n == 0 and not is_step0_retry:
                 fb_state["ref_norm"] = None
                 fb_state["dl_override"] = None
+                fb_state["pb_override"] = None
                 fb_state["override_on"] = False
                 fb_state["ref_key_masks"] = None
                 fb_state["slow_schedule"] = False
@@ -1199,6 +1207,9 @@ class LFH3LocalMassControl:
                 JEPA_CLOSED_LOOP_STATE["retry_step0_kv"] = False
             elif is_step0_retry:
                 fb_state["hd_kv_active"] = True
+                fb_state["override_on"] = False
+                fb_state["dl_override"] = None
+                fb_state["pb_override"] = None
             elif n == 1 and auto_scale:
                 # Detect multi-step gentle schedules (e.g. DMAD 8-step euler+beta or Base 20-step
                 # euler+simple where step 1 sigma is still >= 0.985, vs 6-step Pika Flex lcm at 0.973).
@@ -1227,6 +1238,7 @@ class LFH3LocalMassControl:
             need_img_spans = (
                 float(pic_boost) > 0.0
                 or bool(fb_state["hd_kv_active"])
+                or fb_state["pb_override"] is not None
                 or (bool(mask_ref_bg) and fb_state["ref_key_masks"] is None)
             )
             if need_img_spans and lay is not None and refs:
@@ -1313,17 +1325,17 @@ class LFH3LocalMassControl:
                 retry_hi = (lo + 1) if is_large_hero else eff_hi
                 if fb_state["hd_kv_active"] and n <= retry_hi and n_spatial > 320:
                     if not is_large_hero:
-                        # Non-person HD objects (cans, logos, products): strong appearance
-                        # erasure across blocks 6..42 + Picture boost through eff_hi (gentle step-5 taper).
+                        # Non-person HD objects (cans, logos, products): strong geometry + appearance
+                        # erasure across blocks 2..44 + Picture boost through eff_hi (gentle step-5 taper).
                         if n >= eff_hi:
-                            cur_kv_k = 0.55
-                            cur_kv_v = 0.50
-                            cur_pic_boost = max(cur_pic_boost, 0.75)
+                            cur_kv_k = 0.45
+                            cur_kv_v = 0.40
+                            cur_pic_boost = max(cur_pic_boost, 1.00)
                         else:
-                            cur_kv_k = 0.25
-                            cur_kv_v = 0.20
-                            cur_pic_boost = max(cur_pic_boost, 1.50)
-                        cur_kv_b0, cur_kv_b1 = 6, 42
+                            cur_kv_k = 0.15
+                            cur_kv_v = 0.12
+                            cur_pic_boost = max(cur_pic_boost, 2.00)
+                        cur_kv_b0, cur_kv_b1 = 2, 44
                     elif n_spatial >= 700:
                         # 1.0 MP+ native HD heroes: scale softening & blocks for ~4x spatial tokens
                         cur_kv_k = 0.30
@@ -1351,6 +1363,10 @@ class LFH3LocalMassControl:
                     cur_kv_v = auto_kv_val
                     cur_v_blur_k = auto_v_blur_k
 
+            eff_pic_boost = cur_pic_boost
+            if not is_large_hero and step_in_range and fb_state["pb_override"] is not None:
+                eff_pic_boost = (float(cur_pic_boost) + fb_state["pb_override"]).clamp(max=3.0)
+
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,
                 "w": w,
@@ -1362,7 +1378,7 @@ class LFH3LocalMassControl:
                 "v_blur_k": cur_v_blur_k,
                 "kv_b0": cur_kv_b0,
                 "kv_b1": cur_kv_b1,
-                "pic_boost": cur_pic_boost,
+                "pic_boost": eff_pic_boost,
                 "img_spans": img_spans,
                 "text_boost": auto_text_boost if step_in_range else 0.0,
                 "text_span": text_span,
@@ -1440,16 +1456,28 @@ class LFH3LocalMassControl:
                         )
                         if not is_person and n_stuck > 0:
                             base_next = math.log(max(1e-4, eff_mass)) if (n + 1) <= eff_hi else 0.0
+                            # Escalate beyond 0.02 -> 0.002 + per-frame <Picture 1> boost ONLY on
+                            # frames that are genuinely stuck (never touching already-swapped frames or t=0).
+                            stuck_dl = math.log(0.002) if eff_mass <= 0.025 else math.log(0.02)
                             per_frame_dl = torch.where(
                                 stuck_t,
-                                torch.tensor(math.log(0.02), device=pred_norm.device),
+                                torch.tensor(stuck_dl, device=pred_norm.device),
                                 torch.tensor(base_next, device=pred_norm.device),
                             )
                             fb_state["dl_override"] = per_frame_dl.view(-1, 1, 1).expand_as(m_dev).reshape(-1).cpu()
+                            per_frame_pb = torch.where(
+                                stuck_t,
+                                torch.tensor(1.5, device=pred_norm.device),
+                                torch.tensor(0.0, device=pred_norm.device),
+                            )
+                            if per_frame_pb.numel() > 0:
+                                per_frame_pb[0] = 0.0
+                            fb_state["pb_override"] = per_frame_pb.view(-1, 1, 1).expand_as(m_dev).reshape(-1).cpu()
                             fb_state["override_on"] = True
                         else:
                             fb_state["override_on"] = False
                             fb_state["dl_override"] = None
+                            fb_state["pb_override"] = None
 
             return result
 
