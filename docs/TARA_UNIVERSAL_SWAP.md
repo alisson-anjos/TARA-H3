@@ -48,7 +48,7 @@ Instead of asking users to write multi-paragraph structured prompts or running a
 - **HuggingFace repo:** [`Alissonerdx/TE-PK-Minimax-H3`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl)
 - **Single self-contained file:**
   - `qwen3vl/h3_swap_roles_qwen3vl_pk.safetensors` (`22.6 MB`: `vocab [151936, 64] fp16`, `projection [576, 512] fp32`, `readout [1089, 3] fp32`, + embedded `tokenizer_json_zlib [uint8]` `1.92 MB`, SHA-256 verified)
-- **Calibration metrics:** `fit = 16,500`, `ridge = 0.005`, **95.5% exact role extraction** (`2,865 / 3,000` validation prompts), **`< 1 ms` on CPU**.
+- **Calibration metrics (v3):** `fit = 150,000` (`50k Senorita-2M` + `50k CoinVE-200K` + `25k` shared-head EN compounds + `25k` PT compounds, `ridge = 0.001`), **86.7% Senorita-2M**, **72.0% CoinVE-200K long compounds** (up from 1.5% in v1), **71.3% PT compounds**, **`< 1 ms` on CPU**. Supports varied natural verbs (`replace`, `swap`, `switch`, `substitute`, `transform`, `turn`, `change`, `modify`, `edit`, `make ... look like`, `morph`, `troque`, `substitua`, `mude`, `transforme`).
 
 #### Why Build a Plato's Key for Qwen3-VL Itself? (Self-Key Design)
 Most Plato's Keys translate *between* two different models (e.g., Gemma 4 → Qwen3-VL-32B). Here, we built a **self-readout Plato's Key directly on MiniMax-H3's own native text encoder (`Qwen3-VL-32B`)** for three specific engineering reasons:

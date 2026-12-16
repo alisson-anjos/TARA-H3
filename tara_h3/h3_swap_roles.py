@@ -91,13 +91,25 @@ def solve(gram, rhs, ridge):
     return torch.linalg.solve(gram + torch.eye(len(gram)) * reg, rhs).float().contiguous()
 
 
+_EDGE_RELATIONS = {
+    "with", "into", "for", "to", "by", "look", "like", "become",
+    "em", "por", "pelo", "pela", "para",
+}
+_LEADING_ARTICLES = {"the", "a", "an", "o", "os", "as", "um", "uma"}
+
+
 def decode(tokens, roles):
     names = []
     for role in (1, 2):
         indices = [i for i, label in enumerate(roles) if label == role]
         if not indices or indices[-1] - indices[0] + 1 != len(indices):
             raise ValueError("Cannot identify a single source and replacement")
-        names.append(" ".join(tokens[i] for i in indices))
+        span = [tokens[i] for i in indices]
+        while len(span) > 1 and span[-1] in _EDGE_RELATIONS:
+            span.pop()
+        while len(span) > 1 and span[0] in _LEADING_ARTICLES:
+            span.pop(0)
+        names.append(" ".join(span))
     if names[0] == names[1]:
         raise ValueError("Source and replacement must differ")
     return tuple(names)
@@ -107,11 +119,18 @@ def infer(text, tokenizer, key):
     tokens = words(text)
     if not 3 <= len(tokens) <= 64:
         raise ValueError("Expected a short swap instruction")
-    verbs = {"turn", "replace", "swap", "change", "transform", "convert", "alter", "put", "use",
-             "trocar", "troque", "substitua", "transforme"}
+    verbs = {
+        "turn", "replace", "swap", "change", "transform", "convert", "alter", "put", "use",
+        "switch", "substitute", "exchange", "modify", "edit", "make", "morph",
+        "trocar", "troque", "substitua", "transforme", "mude", "mudar", "coloque", "colocar",
+    }
     if not verbs.intersection(tokens[:5]) or set(tokens) & {"not", "never", "não", "and", "or", "e", "ou"}:
         raise ValueError("Expected one positive swap instruction. Use manual roles for complex edits.")
-    if not set(tokens) & {"into", "to", "with", "for", "instead", "place", "em", "por", "pelo", "pela", "lugar"}:
+    relations = {
+        "into", "to", "with", "for", "by", "instead", "place", "like", "become",
+        "em", "por", "pelo", "pela", "para", "lugar",
+    }
+    if not set(tokens) & relations:
         raise ValueError("Missing swap relation. Use manual roles.")
     scores = features([tokens], tokenizer, key) @ key["readout"]
     return decode(tokens, scores.argmax(1).tolist())

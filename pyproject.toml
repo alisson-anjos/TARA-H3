@@ -1,7 +1,7 @@
 [project]
 name = "tara-h3"
 description = "TARA-H3: Temporally Aligned Reference Attention and Universal Video Swap (Qwen3-VL Plato's Key, native OWLv2 + V-JEPA 2, SuperSAM bridge, per-token Local Mass Control, real-time TAEH3 + V-JEPA 2 JEPA Guider) for MiniMax H3 in ComfyUI."
-version = "0.7.1"
+version = "0.7.2"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = ["huggingface_hub", "safetensors", "tokenizers"]
