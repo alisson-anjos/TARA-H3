@@ -67,7 +67,11 @@ def latent_frame_span(t: int, num_frames: int) -> tuple[int, int]:
     return start, end
 
 
-_PERSON_WORDS = frozenset({"woman", "man", "girl", "boy", "person", "lady", "guy", "child", "kid", "singer", "drummer", "dancer"})
+_PERSON_WORDS = frozenset({
+    "woman", "man", "girl", "boy", "person", "lady", "guy", "child", "kid",
+    "singer", "drummer", "dancer", "guitarist", "skater", "performer",
+    "actor", "actress", "musician", "face", "head", "portrait", "couple", "character",
+})
 
 
 def _expand_owl_queries(query: str) -> list[str]:
@@ -251,31 +255,25 @@ def detect_latent_shot_ids(
     *,
     cut_threshold: float = 22.0,
 ) -> list[int]:
-    """Assign each H3 latent frame ``t in [0, T)`` a contiguous integer shot ID.
-
-    Detects true scene cuts on consecutive pixel frames using isolated-peak detection
-    (prevents fast action / backflips / camera pans from shredding a continuous shot
-    into dozens of 1-frame fake shots).
+    """Assign each H3 latent frame ``t in [0, T)`` a contiguous integer shot ID
+    using the shared multi-cue motion-robust shot boundary detector.
     """
     N = len(pil_frames)
     if T <= 0 or N == 0:
         return []
     if N < 3:
         return [0] * T
-    px_thumbs = [np.asarray(im.resize((64, 64)), dtype=np.float32) for im in pil_frames]
-    diffs = [0.0] + [float(np.abs(px_thumbs[i] - px_thumbs[i - 1]).mean()) for i in range(1, N)]
-    med = float(np.median(diffs[1:])) if N > 1 else 0.0
-    thr = max(float(cut_threshold), med * 3.0)
+    from .minimax_h3_where_swap import _detect_shot_cuts_multicue
+
+    thumbs = np.stack([np.asarray(im.resize((96, 96)), dtype=np.float32) / 255.0 for im in pil_frames], axis=0)
+    cuts = _detect_shot_cuts_multicue(torch.from_numpy(thumbs))
     cut_latents: set[int] = set()
     last_cut = -2
-    for i in range(1, N):
-        prev_d = diffs[i - 1]
-        next_d = diffs[i + 1] if i + 1 < N else 0.0
-        if diffs[i] > thr and diffs[i] > 2.0 * max(prev_d, next_d):
-            lt = latent_of(i)
-            if 2 <= lt <= T - 2 and lt - last_cut >= 2:
-                cut_latents.add(lt)
-                last_cut = lt
+    for c in cuts:
+        lt = latent_of(c)
+        if 2 <= lt <= T - 2 and lt - last_cut >= 2:
+            cut_latents.add(lt)
+            last_cut = lt
     shot_ids = []
     cur = 0
     for t in range(T):

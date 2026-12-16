@@ -189,3 +189,39 @@ def test_fill_mask_holes_closes_interior_gaps_without_touching_border():
     filled = vw._fill_mask_holes(m)
     assert bool(filled[3, 3].item()), "Enclosed interior hole must be filled"
     assert not bool(filled[0, 0].item()) and not bool(filled[6, 6].item()), "Border background must stay False"
+
+
+def test_multicue_sbd_catches_real_cut_and_ignores_smooth_pan():
+    from tara_h3.minimax_h3_where_swap import _shot_starts
+
+    # 34 frames (T=10): frames 0..16 = textured vertical gradient with smooth pan,
+    # frames 17..33 = completely different checkerboard scene (real cut at f=17 -> lat 5).
+    H, W = 64, 64
+    yy = torch.linspace(0.0, 1.0, H).view(H, 1).expand(H, W)
+    xx = torch.linspace(0.0, 1.0, W).view(1, W).expand(H, W)
+    frames = []
+    for i in range(17):
+        shift = (xx + i * 0.015) % 1.0
+        img = torch.stack([shift, 0.2 * yy, 1.0 - shift], dim=-1)
+        frames.append(img)
+    cb = (((torch.arange(H).view(H, 1) // 8) + (torch.arange(W).view(1, W) // 8)) % 2).float()
+    for _ in range(17):
+        img = torch.stack([0.1 + 0.8 * cb, 0.8 - 0.6 * cb, 0.2 * torch.ones_like(cb)], dim=-1)
+        frames.append(img)
+    video = torch.stack(frames, dim=0)
+    starts = _shot_starts(video, T=10)
+    assert starts == [0, 5], f"Expected exact single cut at latent 5, got {starts}"
+
+
+def test_auto_timed_prompt_headers_for_person_vs_object():
+    from tara_h3.minimax_h3_universal_swap import LFH3AutoTimedPrompt
+
+    where = torch.zeros((6, 4, 4), dtype=torch.float32)
+    where[:, 1:3, 1:3] = 1.0  # 25% coverage (normal non-macro object)
+    node = LFH3AutoTimedPrompt()
+    (person_prompt,) = node.build(where, "woman", "redhead woman", num_frames=21, fps=24.0)
+    (object_prompt,) = node.build(where, "phone", "pistol", num_frames=21, fps=24.0)
+    assert person_prompt.startswith("character_swap:\n"), "Person swaps must keep character_swap: header"
+    assert not object_prompt.startswith("object_swap:"), "Object swaps must start directly with subject_definitions:"
+    assert object_prompt.startswith("subject_definitions:\n")
+    assert "adapting shape and size naturally" in object_prompt

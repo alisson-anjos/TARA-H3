@@ -162,6 +162,11 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
             print(f'[TARA-H3] first attention starting: backend={display_backend}, Q={tuple(q.shape)}, dtype={q.dtype}',flush=True)
             if q.is_cuda: torch.cuda.synchronize(q.device)
             started=time.perf_counter()
+        if plan is not None:
+            try:
+                plan._current_block = block
+            except AttributeError:
+                pass
         if reference_biases:
             out = partitions(q,k,v,reference_biases)
         elif chosen == AUGMENTED:
@@ -376,8 +381,12 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
             plan_cache[1].mass_log = math.log(reference_mass) if preserve_mass else 0.0
         if preserve_mass and not dropping:
             # one-pass Sage fused kernel with a separate motion-video normalizer (falls back to sage partitions);
-            # an explicit flash/sage partitions choice is kept.
-            active_backend = dense_backend if dense_backend in (BACKENDS[0], BACKENDS[3]) else BACKENDS[4]
+            # an explicit flash/sage partitions choice is kept. When LFH3LocalMassControl is active, force
+            # partitions so per-token local mass/halo/boost hooks in fast.attention always execute.
+            if to.get('_tara_local_mass_active'):
+                active_backend = BACKENDS[0] if dense_backend == BACKENDS[0] else BACKENDS[3]
+            else:
+                active_backend = dense_backend if dense_backend in (BACKENDS[0], BACKENDS[3]) else BACKENDS[4]
         if active_backend == AUGMENTED and not isinstance(plan_cache[1], augmented.LazyPlan):
             plan_cache[1] = augmented.LazyPlan(layout.position_ids[:, 0].float()/40.0, source, target, bias_strength,
                                                window, falloff, cap)

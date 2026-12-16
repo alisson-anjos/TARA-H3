@@ -629,11 +629,12 @@ class LFH3AutoTimedPrompt:
             else:
                 lines.append(
                     f"[{s0:.2f}s - {s1:.2f}s] Replace every visible {src} with <Subject 1>, "
-                    f"matching exact positions, count, scale and orientation. No original {src} remains."
+                    f"adapting shape and size naturally to <Subject 1> while matching position, lighting and camera motion. No original {src} remains."
                 )
 
         if is_person:
             prompt = (
+                "character_swap:\n"
                 "subject_definitions:\n"
                 "<Video 1> supplies every shot, movement, background and transition.\n"
                 f"<Subject 1> is the {rep} from <Picture 1>.\n"
@@ -701,11 +702,8 @@ def _install_local_mass():
         dl = c["delta_log"]
         if torch.is_tensor(dl):
             dl = dl.to(k.device, torch.float32)
-        local_ml = torch.where(
-            w >= 0.5,
-            base_ml + dl,
-            torch.as_tensor(base_ml, device=k.device, dtype=torch.float32),
-        )
+        w_soft = c.get("w_soft", (w >= 0.5).float()).to(k.device, torch.float32)
+        local_ml = base_ml + w_soft * dl
         plan.mass_log = local_ml
         plan.preserve_mass = True
         k_keep = float(c.get("kv_key", 1.0))
@@ -743,15 +741,16 @@ def _install_local_mass():
                     T_f, R_f = plan.frames, plan.source_frame_rows
                     if T_f * R_f == w.numel():
                         m_w = (w >= 0.5).float().view(1, 1, T_f, R_f, 1)
+                        m_blend = w_soft.clamp(0.0, 1.0).view(1, 1, T_f, R_f, 1)
                         denom = m_w.sum(dim=3, keepdim=True).clamp(min=1.0)
                         if k_keep < 0.999:
                             ks = k0[:, :, sa:sb].float().view(k0.shape[0], k0.shape[1], T_f, R_f, -1)
                             k_mean = (ks * m_w).sum(dim=3, keepdim=True) / denom
-                            k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_w * (k_mean - ks)).reshape_as(k0[:, :, sa:sb]).to(k.dtype)
+                            k[:, :, sa:sb] = (ks + (1.0 - k_keep) * m_blend * (k_mean - ks)).reshape_as(k0[:, :, sa:sb]).to(k.dtype)
                         if v_keep < 0.999:
                             vs = v0[:, :, sa:sb].float().view(v0.shape[0], v0.shape[1], T_f, R_f, -1)
                             v_mean = (vs * m_w).sum(dim=3, keepdim=True) / denom
-                            v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_w * (v_mean - vs)).reshape_as(v0[:, :, sa:sb]).to(v.dtype)
+                            v[:, :, sa:sb] = (vs + (1.0 - v_keep) * m_blend * (v_mean - vs)).reshape_as(v0[:, :, sa:sb]).to(v.dtype)
                     else:
                         m_w = (w >= 0.5).float().view(1, 1, -1, 1)
                         denom = m_w.sum(dim=2, keepdim=True).clamp(min=1.0)
@@ -766,11 +765,7 @@ def _install_local_mass():
                 kv_softened = True
         biases = list(kw.get("reference_biases") or [])
         if c.get("pic_boost", 0.0) > 0.0 and c.get("img_spans"):
-            gain = torch.where(
-                w >= 0.5,
-                torch.tensor(c["pic_boost"], device=k.device, dtype=torch.float32),
-                torch.tensor(0.0, device=k.device, dtype=torch.float32),
-            )
+            gain = w_soft * float(c["pic_boost"])
             for ia, ib in c["img_spans"]:
                 biases.append((ia, ib, gain))
         if c.get("text_boost", 0.0) > 0.0 and c.get("text_span") is not None:
@@ -1029,6 +1024,22 @@ class LFH3LocalMassControl:
 
         w = where.flatten().float()
         w3_shape = tuple(int(x) for x in w3.shape) if w3.ndim == 3 else None
+        # Feathered 2-ring soft attention halo ONLY for non-person objects (t >= 1, non-macro),
+        # breaking the tight-mask silhouette prison for shape-changing swaps (e.g. phone -> pistol)
+        # while keeping t=0 (isolated image latent) and people/faces strictly binary.
+        if not is_large_hero and w3.ndim == 3 and bool((w3 >= 0.5).any().item()):
+            core = (w3 >= 0.5).float()[:, None]
+            dil1 = F.max_pool2d(core, kernel_size=3, stride=1, padding=1)
+            ring1 = (dil1 - core).clamp(min=0.0)
+            dil2 = F.max_pool2d(dil1, kernel_size=3, stride=1, padding=1)
+            ring2 = (dil2 - dil1).clamp(min=0.0)
+            allow_halo = (per_frame_cov > 0.0) & (per_frame_cov < 0.70)
+            if allow_halo.numel() > 0:
+                allow_halo[0] = False
+            ah = allow_halo.float().view(-1, 1, 1, 1)
+            w_soft = (core + ah * (0.55 * ring1 + 0.20 * ring2))[:, 0].reshape(-1)
+        else:
+            w_soft = (w >= 0.5).float()
         n_vid_tokens = int(w.numel())
         n_frames_lat = int(w3_shape[0]) if w3_shape is not None else 42
         token_scale = 1.0
@@ -1299,15 +1310,20 @@ class LFH3LocalMassControl:
             cur_pic_boost = float(pic_boost) if step_in_range else 0.0
             n_spatial = int(w3_shape[1] * w3_shape[2]) if w3_shape is not None else 252
             if auto_scale and not fb_state["slow_schedule"]:
-                retry_hi = (lo + 1) if is_large_hero else (lo + 3)
+                retry_hi = (lo + 1) if is_large_hero else eff_hi
                 if fb_state["hd_kv_active"] and n <= retry_hi and n_spatial > 320:
                     if not is_large_hero:
                         # Non-person HD objects (cans, logos, products): strong appearance
-                        # erasure across blocks 6..42 + Picture boost inside where == 1.
-                        cur_kv_k = 0.25
-                        cur_kv_v = 0.20
+                        # erasure across blocks 6..42 + Picture boost through eff_hi (gentle step-5 taper).
+                        if n >= eff_hi:
+                            cur_kv_k = 0.55
+                            cur_kv_v = 0.50
+                            cur_pic_boost = max(cur_pic_boost, 0.75)
+                        else:
+                            cur_kv_k = 0.25
+                            cur_kv_v = 0.20
+                            cur_pic_boost = max(cur_pic_boost, 1.50)
                         cur_kv_b0, cur_kv_b1 = 6, 42
-                        cur_pic_boost = max(cur_pic_boost, 1.5)
                     elif n_spatial >= 700:
                         # 1.0 MP+ native HD heroes: scale softening & blocks for ~4x spatial tokens
                         cur_kv_k = 0.30
@@ -1338,6 +1354,7 @@ class LFH3LocalMassControl:
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,
                 "w": w,
+                "w_soft": w_soft,
                 "w3_shape": w3_shape,
                 "delta_log": cur_dl if mass_active else 0.0,
                 "kv_key": cur_kv_k,
@@ -1355,8 +1372,13 @@ class LFH3LocalMassControl:
                 "block": 0,
                 "calls": 0,
             }
+            call_args = args
+            if is_on:
+                to_c = dict(args["c"].get("transformer_options") or {})
+                to_c["_tara_local_mass_active"] = True
+                call_args = dict(args, c=dict(args["c"], transformer_options=to_c))
             try:
-                result = prev(fn, args) if prev else fn(args["input"], args["timestep"], **args["c"])
+                result = prev(fn, call_args) if prev else fn(call_args["input"], call_args["timestep"], **call_args["c"])
             finally:
                 _MASS_ST["ctrl"] = None
                 if n == lo:
