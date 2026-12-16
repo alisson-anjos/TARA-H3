@@ -27,19 +27,21 @@ Motion Transfer TARA v1.0 LoRA (one LoRA trained with TARA, not TARA itself); sa
 | TARA-H3 Reference Attention Binding (Experimental) | Per-Picture logit gains on top of TARA (connect after the Temporal Alignment node). |
 | TARA-H3 Reference Token Drop | Optional speed-up: leaves out the motion video's predictable tokens. Works alone with any H3 model or LoRA, or connected before TARA Temporal Alignment, which then applies it together with the bias. |
 | TARA-H3 Token / Word Weight Editor (Experimental) | Prompt text-key logit gains. It needs traced conditioning from [BFS Native Reference Set to Video](https://github.com/alisson-anjos/ComfyUI-BFSNodes) or the H3 CLIP plus the exact prompt. |
-| **TARA H3 Swap Roles (Qwen3-VL Plato's Key)** | Extracts `(source, replacement)` roles from a 1-line swap instruction in `<1 ms` on CPU using the auto-downloaded Qwen3-VL Plato's Key ([`Alissonerdx/TE-PK-Minimax-H3`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl)). |
-| **TARA H3 OWLv2 + V-JEPA 2 Where Map** | Builds an H3-aligned `(T, H//32, W//32)` target map using open-vocabulary OWLv2 + V-JEPA 2 (layers 10–14) with shot-aware hysteresis, portrait silhouette refinement, and macro close-up recovery. |
+| **TARA H3 Swap Roles (Qwen3-VL Plato's Key)** | Extracts `(source, replacement)` roles from a 1-line swap instruction in `<1 ms` on CPU (`0 MB` VRAM) using a single-file 22 MB Qwen3-VL Plato's Key with embedded tokenizer ([`Alissonerdx/TE-PK-Minimax-H3`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl)). |
+| **TARA H3 OWLv2 + V-JEPA 2 Where Map** | Builds an H3-aligned `(T, H//32, W//32)` target map using 100% native ComfyUI OWLv2 + V-JEPA 2 (layers 10–14, zero `transformers`) with shot-aware hysteresis, portrait silhouette refinement, macro close-up recovery, and optional two-signal V-JEPA 2 Predictor occlusion recovery. |
 | **TARA H3 Mask (SuperSAM / Molmo / SAM3) -> Where Map** | Drop-in bridge converting any ComfyUI `MASK` (e.g. from SuperSAM / SAM 3) to H3's exact `(1, 4, 4, 4, 4)` `TARA_WHERE` grid. |
 | **TARA H3 Auto Timed Swap Prompt** | Turns `(source, replacement)` + `TARA_WHERE` active/macro intervals into MiniMax-H3's native structured edit prompt automatically. |
-| **TARA H3 Local Reference Mass Control** | Applies exact per-token `plan.mass_log` (`0.0` outside target, auto-scaled inside target + automatic Structure Guidance on close-up faces/large hero subjects, with full manual override). |
+| **TARA H3 Local Reference Mass Control** | Applies exact per-token `plan.mass_log` (`0.0` outside target, auto-scaled inside target) with automatic 10s+ token scaling, native `0.50–1.0 MP` per-frame target-only K/V softening, `sigma`-based multi-sampler scaling (Pika Flex 6-step, DMAD 8-step, Base 20-step), and auto Structure Guidance (`w = 1.65`) on close-up faces. |
+| **TARA H3 JEPA Guider** | Drop-in `CFGGuider` replacement running analysis-only (`torch.no_grad()`, `~40 ms/step`) closed-loop supervision via CUDA `TAEH3` + `V-JEPA 2` to detect and release stuck frames on the next step with zero pixel perturbation. |
 
-### Universal Video Swap (Zero Manual Masks, 1-Line Prompt)
+### Universal Video Swap (Zero Manual Masks, 1-Line Prompt, Native HD & 10s+)
 
-Full guide, architecture diagram, and model download instructions (automatic & manual): **[`docs/TARA_UNIVERSAL_SWAP.md`](docs/TARA_UNIVERSAL_SWAP.md)**.
+Full guide, architecture diagrams, side-by-side showcase videos, and model download instructions (automatic & manual): **[`docs/TARA_UNIVERSAL_SWAP.md`](docs/TARA_UNIVERSAL_SWAP.md)**.
 
-- **Workflow (OWLv2-Large + V-JEPA 2, fast default):** [`examples/tara_universal_swap_vjepa2.json`](examples/tara_universal_swap_vjepa2.json)
-- **Workflow (SuperSAM Molmo3-4B + SAM 3.1, pixel-accurate masks):** [`examples/tara_universal_swap_supersam.json`](examples/tara_universal_swap_supersam.json)
-- **Qwen3-VL Swap Roles Plato's Key (auto-downloaded on first run):** [`Alissonerdx/TE-PK-Minimax-H3/qwen3vl`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl)
+- **Workflow (OWLv2-Large + V-JEPA 2 + JEPA Guider, fast default):** [`examples/tara_universal_swap_vjepa2.json`](examples/tara_universal_swap_vjepa2.json)
+- **Workflow (SuperSAM Molmo3-4B + SAM 3.1 + JEPA Guider, pixel-accurate masks):** [`examples/tara_universal_swap_supersam.json`](examples/tara_universal_swap_supersam.json)
+- **Qwen3-VL Swap Roles Plato's Key (22 MB single-file, auto-downloaded):** [`Alissonerdx/TE-PK-Minimax-H3/qwen3vl`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl)
+- **TAEH3 Fast Latent Preview (auto-downloaded by `TARAH3JEPAGuider`):** [`Kijai/MiniMax-H3-TAE/vae_approx/taeh3.safetensors`](https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors)
 
 Requirements: ComfyUI with native MiniMax H3 support; the reference video in **MiniMax H3 Reference to Video**; no Add Guide/first-frame guides on the same path; reference and output must share a 24 fps temporal grid.
 

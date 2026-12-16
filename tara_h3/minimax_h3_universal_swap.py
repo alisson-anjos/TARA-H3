@@ -714,7 +714,10 @@ def _install_local_mass():
         v_keep = float(c.get("kv_val", 1.0))
         k0, v0 = k, v
         kv_softened = False
-        if (k_keep < 0.999 or v_keep < 0.999) and bool((w >= 0.5).any().item()):
+        # Apply K/V identity softening ONLY in mid/appearance DiT blocks (16..38),
+        # leaving early geometry/motion blocks (0..15) 100% untouched so mouth closure,
+        # lip-sync, eyebrows, and shot framing never drift!
+        if (k_keep < 0.999 or v_keep < 0.999) and (16 <= idx <= 38) and bool((w >= 0.5).any().item()):
             sa, sb = plan.source_start, plan.source_stop
             if sb - sa == w.numel():
                 k = k.clone()
@@ -1020,18 +1023,27 @@ class LFH3LocalMassControl:
             eff_mass = max(0.02, round(eff_mass * token_scale, 4))
         if auto_scale and frame_tokens > 280:
             # High-resolution spatial tokens (>0.25 MP, e.g. 0.50 MP = 493, 1.0 MP = 966 tokens/frame)
-            # create sharper Q*K_video spikes inside <Video 1>. Soften K/V per-frame strictly for target
-            # queries inside where==1 on early steps (0-1) while keeping ref/text self-attention clean
-            # and preserving auto structure_guidance (1.65) so facial expressions & lip-sync stay locked!
+            # create sharper Q*K_video spikes inside <Video 1>. Soften K/V per-frame ONLY in mid
+            # appearance blocks (16..38) while leaving geometry/motion blocks (0..15) 100% untouched
+            # so mouth closure, lip-sync, and facial micro-expressions stay locked to <Video 1>!
             res_ratio = float(frame_tokens) / 252.0
             auto_kv_key = max(0.45, round(1.0 - 0.75 * math.log(res_ratio), 3))
-            auto_kv_val = max(0.20, round(1.0 - 1.15 * math.log(res_ratio), 3))
-            eff_mass = min(eff_mass, 0.15)
+            auto_kv_val = max(0.35, round(1.0 - 0.85 * math.log(res_ratio), 3))
         delta_log_scalar = math.log(max(1e-4, eff_mass))
         if auto_scale and not is_large_hero and has_macro_frames and per_frame_cov is not None:
             is_macro_t = (per_frame_cov >= 0.75).view(-1, 1, 1).expand_as(w3).reshape(-1)
             dl_early = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
             dl_late = torch.where(is_macro_t, torch.tensor(math.log(0.02)), torch.tensor(delta_log_scalar))
+        elif auto_scale and is_large_hero and per_frame_cov is not None and eff_mass > 0.15:
+            # Per-frame area scaling: keep gentle eff_mass (0.55-0.65) on close-up frames
+            # while dropping to strong suppression (~0.12) on wide/action frames (e.g. backflips)
+            # so the swapped character never reverts when moving far from camera.
+            wide_mass = max(0.02, min(float(inside_mass), 0.12) * token_scale)
+            t_f = ((per_frame_cov - 0.25) / 0.25).clamp(0.0, 1.0)
+            per_frame_mass = wide_mass + t_f * (eff_mass - wide_mass)
+            per_frame_dl = torch.log(per_frame_mass.clamp(min=1e-4)).view(-1, 1, 1).expand_as(w3).reshape(-1)
+            dl_early = per_frame_dl
+            dl_late = per_frame_dl
         else:
             dl_early = delta_log_scalar
             dl_late = delta_log_scalar
