@@ -1186,6 +1186,11 @@ class LFH3LocalMassControl:
 
             from .h3_jepa_guider import JEPA_CLOSED_LOOP_STATE
 
+            if n == 0:
+                JEPA_CLOSED_LOOP_STATE["seen"] = False
+                JEPA_CLOSED_LOOP_STATE["mean_in"] = 0.0
+                JEPA_CLOSED_LOOP_STATE["n_stuck"] = 0
+
             if fb_state["slow_schedule"] and auto_scale:
                 step_in_range = (sigma >= 0.85) if is_large_hero else (sigma >= 0.25)
                 base_dl = math.log(max(1e-4, min(eff_mass, 0.08))) if is_large_hero else dl_early
@@ -1227,12 +1232,34 @@ class LFH3LocalMassControl:
             if lay is not None and auto_text_boost > 0.0:
                 text_span = next(((s[0], s[1]) for s in lay.segments if s[2] == "text"), None)
 
+            # On Step 0 at 0.50+ MP, apply moderate K/V softening in appearance blocks (16..38)
+            # so identity swaps cleanly without losing mouth/eyebrow motion; on Step 1+, if JEPA
+            # Guider reports a clinging face (n_stuck > 0 or mean_in >= 0.40), escalate to stronger
+            # K/V softening (auto_kv_key / auto_kv_val) to guarantee full release.
+            cur_kv_k = 1.0
+            cur_kv_v = 1.0
+            if step_in_range and (auto_kv_key < 0.999 or auto_kv_val < 0.999):
+                escalate = (
+                    n > lo
+                    and JEPA_CLOSED_LOOP_STATE.get("seen", False)
+                    and (
+                        int(JEPA_CLOSED_LOOP_STATE.get("n_stuck", 0)) > 0
+                        or float(JEPA_CLOSED_LOOP_STATE.get("mean_in", 0.0)) >= 0.40
+                    )
+                )
+                if escalate:
+                    cur_kv_k = auto_kv_key
+                    cur_kv_v = auto_kv_val
+                else:
+                    cur_kv_k = max(auto_kv_key, 0.65)
+                    cur_kv_v = max(auto_kv_val, 0.65)
+
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,
                 "w": w,
                 "delta_log": cur_dl if mass_active else 0.0,
-                "kv_key": auto_kv_key if step_in_range else 1.0,
-                "kv_val": auto_kv_val if step_in_range else 1.0,
+                "kv_key": cur_kv_k,
+                "kv_val": cur_kv_v,
                 "pic_boost": float(pic_boost) if step_in_range else 0.0,
                 "img_spans": img_spans,
                 "text_boost": auto_text_boost if step_in_range else 0.0,
