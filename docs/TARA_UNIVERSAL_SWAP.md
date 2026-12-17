@@ -137,7 +137,7 @@ Instead of blurring K/V, suppressing `<Picture 1>` globally, or blending latents
 ### `TARAH3JEPAGuider` (Real-Time Analysis-Only JEPA Guider via TAEH3 + V-JEPA 2)
 Drop-in replacement for `CFGGuider` on `SamplerCustomAdvanced`:
 - **How it works (Analysis-Only Closed-Loop, `~40 ms/step`, `no_grad`):** After each denoising step, unpacks the predicted video latent `x0_pred`, decodes 16 evenly spaced frames on CUDA via **`TAEH3`** (`~3 ms`), and runs **V-JEPA 2 (layers 10–14)** (`~35 ms`, `no_grad`) purely to **analyze** the emerging video — **never injecting approximate autoencoder gradients into `x0_pred`** (zero color shift, zero skin desaturation, zero noise). If any active frame inside `TARA_WHERE` still clings closely to the original object (`jepa_in_t > stick_threshold`), it signals `LFH3LocalMassControl` to lower that frame's `mass_log` to `erase_mass` (`0.02`) on the next step.
-- **TAEH3 Model (auto-downloaded or manual):** [`Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors`](https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors) → `ComfyUI/models/vae_approx/taeh3.safetensors`.
+- **TAEH3 Model (auto-downloaded or manual):** [`Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors`](https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors) → `ComfyUI/models/vae_approx/taeh3.safetensors`. `TARAH3JEPAGuider` natively supports **both** Kijai's 9.8 MB 2D `taeh3.safetensors` (`1.weight .. 23.weight`) and ComfyUI's 22 MB 3D `TAEHV` (`decoder.*`). *(For ComfyUI's built-in live `TAESD` sampler previews, set Preview Method to `TAESD` and use the 22 MB 3D `TAEHV` checkpoint.)*
 
 ---
 

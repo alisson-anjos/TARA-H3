@@ -41,7 +41,7 @@ Full guide, architecture diagrams, side-by-side showcase videos, and model downl
 - **Workflow (OWLv2-Large + V-JEPA 2 + JEPA Guider, fast default):** [`examples/tara_universal_swap_vjepa2.json`](examples/tara_universal_swap_vjepa2.json)
 - **Workflow (SuperSAM Molmo3-4B + SAM 3.1 + JEPA Guider, pixel-accurate masks):** [`examples/tara_universal_swap_supersam.json`](examples/tara_universal_swap_supersam.json)
 - **Qwen3-VL Swap Roles Plato's Key (22 MB single-file, auto-downloaded):** [`Alissonerdx/TE-PK-Minimax-H3/qwen3vl`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl)
-- **TAEH3 Fast Latent Preview (auto-downloaded by `TARAH3JEPAGuider`):** [`Kijai/MiniMax-H3-TAE/vae_approx/taeh3.safetensors`](https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors)
+- **TAEH3 Fast Latent Preview (auto-downloaded by `TARAH3JEPAGuider`):** [`Kijai/MiniMax-H3-TAE/vae_approx/taeh3.safetensors`](https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors) — `TARAH3JEPAGuider` natively supports **both** Kijai's 9.8 MB 2D `taeh3.safetensors` and ComfyUI's 22 MB 3D `TAEHV` format *(note: ComfyUI's built-in `TAESD` live sampler preview expects the 22 MB 3D `TAEHV` checkpoint)*.
 
 Requirements: ComfyUI with native MiniMax H3 support; the reference video in **MiniMax H3 Reference to Video**; no Add Guide/first-frame guides on the same path; reference and output must share a 24 fps temporal grid.
 
