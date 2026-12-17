@@ -282,3 +282,17 @@ def test_local_mass_supports_per_token_pic_boost_tensor():
         assert out.shape == q.shape and torch.isfinite(out).all()
     finally:
         _MASS_ST["ctrl"] = None
+
+
+def test_kijai_2d_taeh3_loader_and_decode_cpu():
+    from tara_h3.h3_jepa_guider import _build_kijai_taeh3_2d, _load_taeh3_from_state_dict, _taeh3_decode_cuda
+
+    ref = _build_kijai_taeh3_2d()
+    sd = ref.decoder.state_dict()
+    assert "1.weight" in sd and "23.weight" in sd and tuple(sd["1.weight"].shape) == (96, 24, 3, 3)
+    loaded = _load_taeh3_from_state_dict(sd)
+    assert loaded is not None and getattr(loaded, "is_2d_taeh3", False)
+    x_lat = torch.randn(1, 24, 3, 4, 4)
+    rgb = _taeh3_decode_cuda(loaded, x_lat)
+    assert tuple(rgb.shape) == (1, 3, 3, 64, 64)
+    assert float(rgb.min()) >= 0.0 and float(rgb.max()) <= 1.0

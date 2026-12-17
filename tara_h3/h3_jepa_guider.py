@@ -87,6 +87,104 @@ def _resolve_taeh3_path(taeh3_name: str) -> Path:
     )
 
 
+def _build_kijai_taeh3_2d():
+    """Native PyTorch 2D decoder matching Kijai's 9.8 MB `taeh3.safetensors`
+    (Kijai/MiniMax-H3-TAE, 81 keys `1.weight (96,24,3,3) .. 23.weight (3,64,3,3)`, 16x spatial).
+    """
+    import torch.nn as nn
+
+    def _conv(n_in: int, n_out: int, **kw):
+        return nn.Conv2d(n_in, n_out, 3, padding=1, **kw)
+
+    class _Block(nn.Module):
+        def __init__(self, n_in: int, n_out: int):
+            super().__init__()
+            self.conv = nn.Sequential(
+                _conv(n_in, n_out), nn.ReLU(), _conv(n_out, n_out), nn.ReLU(), _conv(n_out, n_out)
+            )
+            self.skip = nn.Conv2d(n_in, n_out, 1, bias=False) if n_in != n_out else nn.Identity()
+            self.fuse = nn.ReLU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fuse(self.conv(x) + self.skip(x))
+
+    class _Clamp(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.tanh(x / 3.0) * 3.0
+
+    class _KijaiTAEH3Wrapper(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.is_2d_taeh3 = True
+            self.show_progress_bar = False
+            self.decoder = nn.Sequential(
+                _Clamp(),
+                _conv(24, 96),
+                nn.ReLU(),
+                _Block(96, 96),
+                _Block(96, 96),
+                _Block(96, 96),
+                nn.Upsample(scale_factor=2),
+                _conv(96, 96, bias=False),
+                _Block(96, 96),
+                _Block(96, 96),
+                _Block(96, 96),
+                nn.Upsample(scale_factor=2),
+                _conv(96, 96, bias=False),
+                _Block(96, 64),
+                _Block(64, 64),
+                _Block(64, 64),
+                nn.Upsample(scale_factor=2),
+                _conv(64, 64, bias=False),
+                _Block(64, 64),
+                _Block(64, 64),
+                nn.Upsample(scale_factor=2),
+                _conv(64, 64, bias=False),
+                _Block(64, 64),
+                _conv(64, 3),
+            )
+
+    return _KijaiTAEH3Wrapper()
+
+
+def _load_taeh3_from_state_dict(sd: dict):
+    """Load either:
+      1. Kijai's 9.8 MB 2D TAEH3 (`1.weight (96,24,3,3) .. 23.weight (3,64,3,3)`), OR
+      2. ComfyUI's 22 MB 3D TAEHV (`decoder.1.weight (256,24,3,3) .. decoder.22.bias (12,)`).
+    """
+    # Format 1: Kijai 9.8 MB 2D TAEH3 (flat keys `1.weight .. 23.weight`, or `decoder.1.weight .. decoder.23.weight`)
+    k_sd = sd
+    if "1.weight" not in k_sd and "decoder.1.weight" in k_sd and "decoder.23.weight" in k_sd:
+        k_sd = {k[len("decoder."):]: v for k, v in sd.items() if k.startswith("decoder.")}
+    if "1.weight" in k_sd and "23.weight" in k_sd and tuple(k_sd["1.weight"].shape[:2]) == (96, 24):
+        cand2d = _build_kijai_taeh3_2d()
+        cand2d.decoder.load_state_dict(k_sd, strict=True)
+        return cand2d
+
+    # Format 2: 22 MB 3D TAEHV (direct comfy.taesd.taehv.TAEHV, with VAE(sd) fallback)
+    try:
+        from comfy.taesd.taehv import TAEHV  # type: ignore
+
+        cand = TAEHV(latent_channels=24, latent_format=None)
+        missing, _ = cand.load_state_dict(sd, strict=False)
+        dec_missing = [k for k in missing if k.startswith("decoder.")]
+        if not dec_missing:
+            return cand
+    except Exception:
+        pass
+
+    try:
+        from comfy.sd import VAE  # type: ignore
+
+        vae_obj = VAE(sd)
+        fsm = getattr(vae_obj, "first_stage_model", None)
+        if fsm is not None:
+            return fsm
+    except Exception:
+        pass
+    return None
+
+
 def _get_taeh3(taeh3_name: str, device: torch.device, dtype: torch.dtype):
     key = f"{taeh3_name}:{dtype}"
     model = _TAEH3_CACHE.get(key)
@@ -95,29 +193,12 @@ def _get_taeh3(taeh3_name: str, device: torch.device, dtype: torch.dtype):
 
         path = _resolve_taeh3_path(taeh3_name)
         sd = comfy.utils.load_torch_file(str(path))
-        taeh3 = None
-        # Prefer direct native TAEHV(latent_channels=24) loading so builds where ComfyUI's
-        # generic VAE(sd) lacks the MiniMax-H3 branch (returning first_stage_model=None)
-        # still load Kijai's taeh3.safetensors cleanly.
-        try:
-            from comfy.taesd.taehv import TAEHV  # type: ignore
-
-            cand = TAEHV(latent_channels=24, latent_format=None)
-            missing, _ = cand.load_state_dict(sd, strict=False)
-            dec_missing = [k for k in missing if k.startswith("decoder.")]
-            if not dec_missing:
-                taeh3 = cand
-        except Exception:
-            taeh3 = None
+        taeh3 = _load_taeh3_from_state_dict(sd)
         if taeh3 is None:
-            from comfy.sd import VAE  # type: ignore
-
-            vae_obj = VAE(sd)
-            taeh3 = getattr(vae_obj, "first_stage_model", None)
-        if taeh3 is None:
+            sample = list(sd.keys())[:5]
             raise RuntimeError(
-                f"Failed to load TAEH3 from '{path}'. Ensure ComfyUI is updated to a build with "
-                "comfy.taesd.taehv.TAEHV (latent_channels=24) support and that taeh3.safetensors is valid."
+                f"Failed to load TAEH3 from '{path}' ({len(sd)} keys, sample={sample}). "
+                "Supported formats: Kijai 9.8 MB 2D taeh3.safetensors and ComfyUI 22 MB 3D TAEHV."
             )
         taeh3 = taeh3.to(device=device, dtype=dtype).eval()
         taeh3.show_progress_bar = False
@@ -146,7 +227,15 @@ def _get_vjepa2(device: torch.device, dtype: torch.dtype):
 
 @torch.no_grad()
 def _taeh3_decode_cuda(taeh3, x_lat: torch.Tensor) -> torch.Tensor:
-    """Fast 100%-CUDA analysis decode through TAEH3 (~2-4 ms, no_grad)."""
+    """Fast 100%-CUDA analysis decode through TAEH3 (~2-4 ms, no_grad).
+    Supports both Kijai's 9.8 MB 2D TAEH3 and ComfyUI's 22 MB 3D TAEHV.
+    """
+    if getattr(taeh3, "is_2d_taeh3", False):
+        # x_lat: [1, 24, T_sub, H_lat, W_lat] -> [T_sub, 24, H_lat, W_lat]
+        z2d = x_lat[0].permute(1, 0, 2, 3).contiguous()
+        rgb = taeh3.decoder(z2d).unsqueeze(0)  # [1, T_sub, 3, 16*H_lat, 16*W_lat]
+        return rgb.clamp(0.0, 1.0)
+
     from comfy.taesd.taehv import apply_model_with_memblocks  # type: ignore
 
     z = taeh3.process_in(x_lat).movedim(2, 1)  # [1, T_sub, 24, H_lat, W_lat]
