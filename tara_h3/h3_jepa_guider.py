@@ -92,11 +92,34 @@ def _get_taeh3(taeh3_name: str, device: torch.device, dtype: torch.dtype):
     model = _TAEH3_CACHE.get(key)
     if model is None:
         import comfy.utils  # type: ignore
-        from comfy.sd import VAE  # type: ignore
 
         path = _resolve_taeh3_path(taeh3_name)
         sd = comfy.utils.load_torch_file(str(path))
-        taeh3 = VAE(sd).first_stage_model.to(device=device, dtype=dtype).eval()
+        taeh3 = None
+        # Prefer direct native TAEHV(latent_channels=24) loading so builds where ComfyUI's
+        # generic VAE(sd) lacks the MiniMax-H3 branch (returning first_stage_model=None)
+        # still load Kijai's taeh3.safetensors cleanly.
+        try:
+            from comfy.taesd.taehv import TAEHV  # type: ignore
+
+            cand = TAEHV(latent_channels=24, latent_format=None)
+            missing, _ = cand.load_state_dict(sd, strict=False)
+            dec_missing = [k for k in missing if k.startswith("decoder.")]
+            if not dec_missing:
+                taeh3 = cand
+        except Exception:
+            taeh3 = None
+        if taeh3 is None:
+            from comfy.sd import VAE  # type: ignore
+
+            vae_obj = VAE(sd)
+            taeh3 = getattr(vae_obj, "first_stage_model", None)
+        if taeh3 is None:
+            raise RuntimeError(
+                f"Failed to load TAEH3 from '{path}'. Ensure ComfyUI is updated to a build with "
+                "comfy.taesd.taehv.TAEHV (latent_channels=24) support and that taeh3.safetensors is valid."
+            )
+        taeh3 = taeh3.to(device=device, dtype=dtype).eval()
         taeh3.show_progress_bar = False
         _TAEH3_CACHE[key] = taeh3
         model = taeh3
