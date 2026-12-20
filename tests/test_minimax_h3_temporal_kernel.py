@@ -20,14 +20,21 @@ def fake_api(monkeypatch):
 
 def test_bridge_uses_one_native_call_and_preserves_policy(monkeypatch):
  api,records=fake_api(monkeypatch)
+ api.supports_spark=lambda d:True
  q=SimpleNamespace(device=torch.device('cuda'),dtype=torch.bfloat16)
  plan=SimpleNamespace(source_start=4,source_stop=10,target_start=12,target_stop=21,source_frame_rows=2,target_frame_rows=3,frame_times=(0.,.7,1.4))
  ctx=SimpleNamespace(strength=2.,window=.2,falloff=.25,cap=6.)
  bridge.run('dense',q,q,q,plan,ctx)
  bridge.run('sol',q,q,q,plan,ctx,tau=1.3,token_aug=256,sink_q=(0,1))
- assert len(records)==2 and [r[0] for r in records]==['dense','sol']
+ bridge.run('spark',q,q,q,plan,ctx,tau=1.3,token_aug=0,sink_q=(0,1),topk_ratio=0.2,key_order_from=64)
+ assert len(records)==3 and [r[0] for r in records]==['dense','sol','sol']
  assert records[0][1]==(4,10,12,21,2,3,(0.,.7,1.4),2.,.2,.25,6.)
  assert records[1][2]=={'tau':1.3,'token_aug':256,'sink_q':(0,1)}
+ assert records[2][2]=={'tau':1.3,'token_aug':0,'sink_q':(0,1),'topk_ratio':0.2,'key_order_from':64}
+ assert bridge.supports_spark(q) is True
+ api.supports_spark=lambda d:False
+ assert bridge.supports_spark(q) is False
+ assert bridge.run('spark',q,q,q,plan,ctx,topk_ratio=0.2,key_order_from=64) is None
  ctx.strength=3.
  assert bridge.policy_for(api,plan,ctx)[7]==3.
 

@@ -1,5 +1,6 @@
 """Native Kitchen extension: existing installation or verified first-use cache."""
 import importlib
+import inspect
 try:
     from . import minimax_h3_temporal_bootstrap as bootstrap
 except ImportError:
@@ -32,9 +33,22 @@ def policy_for(api, plan, ctx):
     return plan._native_temporal_policy
 
 
+def supports_spark(q):
+    api = api_for(q)
+    if api is None:
+        return False
+    check = getattr(api, 'supports_spark', None)
+    if callable(check):
+        return bool(check(q.device))
+    sol_fn = getattr(api, 'sol_attn', None)
+    return sol_fn is not None and 'key_order_from' in inspect.signature(sol_fn).parameters
+
+
 def run(kind, q, k, v, plan, ctx, **kwargs):
     api = api_for(q)
     if api is None:
+        return None
+    if (kind == 'spark' or kwargs.get('preserve_mass')) and not supports_spark(q):
         return None
     policy = policy_for(api, plan, ctx)
     if not getattr(plan, '_native_'+kind+'_logged', False):

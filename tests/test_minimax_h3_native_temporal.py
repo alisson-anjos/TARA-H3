@@ -184,6 +184,62 @@ def test_sol_sparse_window_runs_temporal_kernel_and_logs_activation(monkeypatch,
  assert 'sol-attn ACTIVE' in capsys.readouterr().out
 
 
+def test_spark_sparse_window_runs_native_or_falls_back_to_dense(monkeypatch,capsys):
+ from types import ModuleType
+ ck=ModuleType('comfy_kitchen');ck.sol_attn_is_available=lambda device:True
+ monkeypatch.setitem(sys.modules,'comfy_kitchen',ck)
+ l,r=example();aligned,src,tgt=node.temporal_layout(l,r,None)
+ ctx=node.core.TemporalContext(aligned.position_ids[:,0].float()[None]/40,src[None],tgt[None],torch.ones(1,l.seq_len,dtype=torch.bool),2.,.2,.25,6.)
+ plan=node.fast.make_plan(aligned.position_ids,src,tgt,2.,.2,.25,6.)
+ patch=SimpleNamespace(dense_reason=lambda *a:None,log_once=lambda *a:None,sinks=lambda *a:((0,1),(0,1)),tau=1.3,extra_tokens=256,spark_attn=True,topk_ratio=0.2)
+ q,k,v=[torch.randn(1,2,l.seq_len,128) for _ in range(3)]
+ # Without native Spark extension: falls back cleanly to dense backend
+ monkeypatch.setattr(node.sol.native_kernel,'supports_spark',lambda q:False)
+ monkeypatch.setattr(node.fast,'attention',lambda q,k,v,p:node.core.dense_reference(q,k,v,ctx))
+ expected=node.core.dense_reference(q,k,v,ctx)
+ out=node.attention_override(ctx,backend=node.SOL_BACKEND,plan=plan,sparse_patch=patch,dense_backend=node.BACKENDS[0],log_first=True)(None,q,k,v,2,skip_reshape=True,skip_output_reshape=True)
+ torch.testing.assert_close(out,expected)
+ assert 'spark-attn dense fallback' in capsys.readouterr().out
+ # With native Spark extension: dispatches to sol.attention with spark_attn=True, token_aug=0
+ seen=[]
+ monkeypatch.setattr(node.sol.native_kernel,'supports_spark',lambda q:True)
+ monkeypatch.setattr(node.sol,'attention',lambda *a,**kw:(seen.append(kw),torch.zeros_like(q))[1])
+ out2=node.attention_override(ctx,backend=node.SOL_BACKEND,plan=plan,sparse_patch=patch,dense_backend=node.BACKENDS[0],log_first=True)(None,q,k,v,2,skip_reshape=True,skip_output_reshape=True)
+ assert out2.shape==q.shape and len(seen)==1
+ assert seen[0]['spark_attn'] is True and seen[0]['topk_ratio']==0.2 and seen[0]['token_aug']==0
+ assert 'spark-attn ACTIVE: keep=20.0%' in capsys.readouterr().out
+ # Redistribute mode preserves mass and forwards preserve_mass + mass_log to spark-attn
+ plan.preserve_mass=True;plan.mass_log=-0.5;plan._sol_active_logged=False
+ seen.clear()
+ out3=node.attention_override(ctx,backend=node.SOL_BACKEND,plan=plan,sparse_patch=patch,dense_backend=node.BACKENDS[4],log_first=True)(None,q,k,v,2,skip_reshape=True,skip_output_reshape=True)
+ assert out3.shape==q.shape and len(seen)==1
+ assert seen[0]['spark_attn'] is True and seen[0]['preserve_mass'] is True and seen[0]['mass_log']==-0.5
+ assert 'spark-attn ACTIVE: keep=20.0%, mode=redistribute' in capsys.readouterr().out
+
+
+def test_redistribute_mode_keeps_spark_backend_when_sparse_patch_present(monkeypatch):
+ Patch=type('SparseAttnPatch',(),{'__module__':'comfy_extras.nodes_sparse_attention'})
+ patch=Patch();patch.vsa=False;patch.topk_ratio=0.2;patch.spark_attn=True
+ previous=None
+ def sparse_override(*args):return patch,previous,args
+ sparse_override.__module__='comfy_extras.nodes_sparse_attention'
+ sparse_override.__qualname__='make_attention_override.<locals>.override'
+ m=Model();m.model_options={'transformer_options':{'optimized_attention_override':sparse_override}}
+ selected=[]
+ def capture(ctx,previous=None,backend=None,sparse_patch=None,plan=None,dense_backend=None,**kw):
+  selected.append((backend,sparse_patch,getattr(plan,'preserve_mass',False),getattr(plan,'mass_log',0.0),dense_backend))
+  return 'spark redistribute hook'
+ monkeypatch.setattr(node,'attention_override',capture)
+ patched=node.patch_temporal_model(m,backend=node.AUTO,reference_mode=node.REFERENCE_MODES[2],reference_mass=0.75)
+ l,r=example()
+ out=patched.model_options['model_function_wrapper'](lambda x,t,**c:c,{'input':torch.zeros(1),'timestep':torch.tensor([1.]),'c':{'minimax_payload':{'layout':l,'refs':r},'transformer_options':m.model_options['transformer_options']}})
+ assert out['transformer_options']['optimized_attention_override']=='spark redistribute hook'
+ assert len(selected)==1
+ backend,sp,pm,ml,db=selected[0]
+ import math
+ assert backend==node.SOL_BACKEND and sp is patch and pm is True and abs(ml-math.log(0.75))<1e-6 and db==node.BACKENDS[4]
+
+
 def test_node_prepares_selected_kitchen_before_sampling_but_not_flash(monkeypatch):
  calls=[]
  monkeypatch.setattr(node.sol.native_kernel,'prepare_model',lambda model:calls.append(model))

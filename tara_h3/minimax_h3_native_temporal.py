@@ -140,20 +140,29 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
         reason = None
         if backend == SOL_BACKEND:
             options = kwargs.get('transformer_options') or {}
+            is_spark = sparse_compat.is_spark(sparse_patch)
+            sparse_name = 'spark-attn' if is_spark else 'sol-attn'
+            preserve_mass = bool(getattr(plan, 'preserve_mass', False))
+            mass_log = float(getattr(plan, 'mass_log', 0.0)) if not torch.is_tensor(getattr(plan, 'mass_log', 0.0)) else 0.0
             reason = sparse_patch.dense_reason(options, n, options.get('block_index'))
             if reason is None:
                 import comfy_kitchen as ck
                 if q.shape[-1] != 128 or not ck.sol_attn_is_available(q.device):
-                    reason = 'sol-attn requires head dimension 128 and an available CUDA kernel'
+                    reason = f'{sparse_name} requires head dimension 128 and an available CUDA kernel'
+                elif (is_spark or preserve_mass) and ((ctx.strength and ctx.cap) or (preserve_mass and mass_log != 0.0)) and not sol.native_kernel.supports_spark(q):
+                    reason = f'{sparse_name} temporal {"redistribute" if preserve_mass else "bias"} requires the Kitchen ONE-PASS native extension with Spark support'
             if reason is not None:
                 sparse_patch.log_once(('temporal_dense', n, reason), f'temporal dense fallback: {reason}')
                 chosen = dense_backend
         timing=first[0]
         if timing:
             if reason is not None:
-                print(f'[TARA-H3] sol-attn dense fallback: {reason}',flush=True)
+                sparse_name = 'spark-attn' if (sparse_patch is not None and sparse_compat.is_spark(sparse_patch)) else 'sol-attn'
+                print(f'[TARA-H3] {sparse_name} dense fallback: {reason}',flush=True)
             display_backend=chosen
-            if chosen in (SOL_BACKEND,BACKENDS[2],AUTO) and sol.native_kernel.api_for(q) is not None:
+            if chosen == SOL_BACKEND and sparse_compat.is_spark(sparse_patch) and sol.native_kernel.supports_spark(q):
+                display_backend='spark-attn one-pass (native Kitchen)'
+            elif chosen in (SOL_BACKEND,BACKENDS[2],AUTO) and sol.native_kernel.api_for(q) is not None:
                 display_backend='sol-attn one-pass (native Kitchen)' if chosen==SOL_BACKEND else 'comfy kitchen one-pass (native)'
             elif chosen==AUTO:
                 display_backend='auto: sage fused (no Kitchen one-pass binary for this GPU)'
@@ -189,13 +198,22 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
             if out is None:
                 out = augmented.attention(q,k,v,plan)
         elif chosen == SOL_BACKEND:
+            is_spark = sparse_compat.is_spark(sparse_patch)
+            preserve_mass = bool(getattr(plan, 'preserve_mass', False))
+            mass_log = float(getattr(plan, 'mass_log', 0.0)) if not torch.is_tensor(getattr(plan, 'mass_log', 0.0)) else 0.0
             if not getattr(plan, '_sol_active_logged', False):
-                passes = 1 if sol.native_kernel.api_for(q) is not None else (plan.frames+1 if ctx.strength and ctx.cap else 1)
-                print(f'[TARA-H3] sol-attn ACTIVE: tau={sparse_patch.tau}, exact conditioning keys, {passes} attention pipeline pass(es).',flush=True)
+                mode_tag = ', mode=redistribute' if preserve_mass else ''
+                if is_spark:
+                    print(f'[TARA-H3] spark-attn ACTIVE: keep={sparse_patch.topk_ratio*100:.1f}%{mode_tag}, exact conditioning keys, 1 attention pipeline pass(es).',flush=True)
+                else:
+                    passes = 1 if sol.native_kernel.api_for(q) is not None else (plan.frames+1 if ctx.strength and ctx.cap else 1)
+                    print(f'[TARA-H3] sol-attn ACTIVE: tau={sparse_patch.tau}{mode_tag}, exact conditioning keys, {passes} attention pipeline pass(es).',flush=True)
                 plan._sol_active_logged = True
             _, sink_q = sparse_patch.sinks(options, n)
             out = sol.attention(q,k,v,plan,ctx,tau=sparse_patch.tau,
-                                token_aug=sparse_patch.extra_tokens,sink_q=sink_q)
+                                token_aug=0 if is_spark else sparse_patch.extra_tokens,sink_q=sink_q,
+                                spark_attn=is_spark,topk_ratio=float(sparse_patch.topk_ratio) if is_spark else 0.0,
+                                preserve_mass=preserve_mass,mass_log=mass_log)
         elif chosen == BACKENDS[2]:
             out = kitchen.attention(q,k,v,plan,ctx)
         elif chosen == AUTO:
@@ -381,10 +399,15 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
             plan_cache[1].mass_log = math.log(reference_mass) if preserve_mass else 0.0
         if preserve_mass and not dropping:
             # one-pass Sage fused kernel with a separate motion-video normalizer (falls back to sage partitions);
-            # an explicit flash/sage partitions choice is kept. When LFH3LocalMassControl is active, force
-            # partitions so per-token local mass/halo/boost hooks in fast.attention always execute.
+            # an explicit flash/sage partitions choice is kept. When Model Sparse Attention (spark-attn / sol-attn)
+            # is connected, keep SOL_BACKEND so redistribute runs in the one-pass sparse CUDA kernel (falling back
+            # to sage fused / partitions outside the sparse window or when the Spark kernel is unavailable).
+            # When LFH3LocalMassControl is active, force partitions so per-token local mass/halo/boost hooks execute.
             if to.get('_tara_local_mass_active'):
                 active_backend = BACKENDS[0] if dense_backend == BACKENDS[0] else BACKENDS[3]
+            elif sparse_patch is not None:
+                active_backend = SOL_BACKEND
+                dense_backend = dense_backend if dense_backend in (BACKENDS[0], BACKENDS[3]) else BACKENDS[4]
             else:
                 active_backend = dense_backend if dense_backend in (BACKENDS[0], BACKENDS[3]) else BACKENDS[4]
         if active_backend == AUGMENTED and not isinstance(plan_cache[1], augmented.LazyPlan):
@@ -425,7 +448,10 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
             scale_note = f' (auto from {strength:g}: {rows} reference rows/frame, {TRAIN_MOTION_ROWS} in training)' if bias_strength != strength else ''
             print(f'[TARA-H3] {core.VERSION}: <Video {video_index}>, {int(source.sum())} motion rows; {"native RoPE, bias on the aligned clock" if native_rope else "temporal RoPE aligned"}; soft window={window}s strength={bias_strength:.2f}{scale_note} cap={cap}; images remain native; Add Guide {"kept (native)" if payload.get("keyframes") else "OFF"}; backend={"sage fused, per-row times (token drop)" if getattr(plan_cache[1], "prefer_fused", False) and fused is not None else active_backend}; packed_rows={layout.seq_len}', flush=True)
             if sparse_patch is not None:
-                print('[TARA-H3] sol-attn uses the native one-pass extension when installed; otherwise frame-wise compatibility repeats work. Watch for Kitchen ONE-PASS sol kernel ACTIVE.', flush=True)
+                if sparse_compat.is_spark(sparse_patch):
+                    print('[TARA-H3] spark-attn uses the native one-pass Kitchen extension (falls back to dense when unavailable). Watch for Kitchen ONE-PASS spark kernel ACTIVE.', flush=True)
+                else:
+                    print('[TARA-H3] sol-attn uses the native one-pass extension when installed; otherwise frame-wise compatibility repeats work. Watch for Kitchen ONE-PASS sol kernel ACTIVE.', flush=True)
             logged[0] = True
         calls[0]+=1
         if telemetry:
