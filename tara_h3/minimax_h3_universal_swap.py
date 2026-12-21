@@ -676,6 +676,19 @@ class _StepCounter:
 _MASS_ST = {"ctrl": None}
 
 
+def _match_video_tokens(ref_norm: torch.Tensor, shape) -> torch.Tensor:
+    """<Video 1> tokens [C, T, h, w] resampled to the generated video's token grid (T, h, w).
+
+    The guide video may be encoded at another resolution (or length) than the video being generated, e.g. a
+    608x448 guide for an 832x608 output; the closed loop compares them token by token, so the guide's tokens
+    are interpolated onto the output grid and normalized again."""
+    shape = tuple(int(x) for x in shape)
+    if tuple(ref_norm.shape[1:]) == shape:
+        return ref_norm
+    out = F.interpolate(ref_norm[None].float(), size=shape, mode="trilinear", align_corners=False)[0]
+    return F.normalize(out, dim=0, eps=1e-6)
+
+
 def _install_local_mass():
     from . import minimax_h3_temporal_fast as fast
 
@@ -1432,6 +1445,13 @@ class LFH3LocalMassControl:
                     pred_norm = _extract_video_tokens(result)
                     ref_norm = fb_state["ref_norm"]
                     if pred_norm is not None and tuple(pred_norm.shape[1:]) == tuple(w3.shape):
+                        if tuple(ref_norm.shape[1:]) != tuple(pred_norm.shape[1:]):
+                            print(
+                                f"[TARA-H3 ClosedLoop] <Video 1> tokens {tuple(ref_norm.shape[1:])} resampled to the "
+                                f"output grid {tuple(pred_norm.shape[1:])} (guide and output resolutions differ)",
+                                flush=True,
+                            )
+                            ref_norm = fb_state["ref_norm"] = _match_video_tokens(ref_norm, pred_norm.shape[1:])
                         ref_norm = ref_norm.to(pred_norm.device)
                         cos_map = (pred_norm * ref_norm).sum(dim=0)  # [T, h, w]
                         m_dev = (w3 >= 0.5).to(pred_norm.device)
