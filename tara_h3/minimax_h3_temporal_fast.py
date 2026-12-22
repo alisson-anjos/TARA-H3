@@ -62,6 +62,16 @@ def sage_with_lse(q,k,v):
     return out,lse.float()
 
 
+def efficient_with_lse(q,k,v):
+    # PyTorch Memory-Efficient (CUTLASS/xFormers) attention: supports SM 7.0+ (e.g. RTX 2080) and FP32/FP16/BF16.
+    if q.device.type!='cuda':
+        raise RuntimeError('Fast temporal attention requires CUDA. Choose flex backend for CPU.')
+    result=torch.ops.aten._scaled_dot_product_efficient_attention.default(
+        q.contiguous(),k.contiguous(),v.contiguous(),None,True,0.0,False)
+    # CUTLASS pads log_sumexp along query length to a multiple of 32; slice to exact query length.
+    return result[0],result[1][...,:q.shape[-2]].float()
+
+
 def merge(a,la,b,lb):
     """Stable positive weighted merge. Outputs retain model dtype; LSE stays FP32."""
     total=torch.logaddexp(la,lb)

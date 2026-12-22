@@ -99,6 +99,10 @@ def temporal_layout(native, refs, keyframes, video_index=1, allow_keyframes=Fals
     return result, source, target
 
 
+def _is_kernel_error(exc):
+    return isinstance(exc, (ImportError, RuntimeError, OSError)) or type(exc).__module__.startswith('triton')
+
+
 def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_first=False, sparse_patch=None, dense_backend=None, reference_biases=None, blocks=(0, 10**6), failed=None):
     first=[log_first]
     failed = set() if failed is None else failed
@@ -106,17 +110,29 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
         if backend in (BACKENDS[4], AUTO) and fused is not None and 'fused' not in failed and not biases:
             try:
                 return fused.attention(q,k,v,plan,ctx.strength,ctx.window,ctx.falloff,ctx.cap)
-            except RuntimeError as exc:
+            except Exception as exc:
+                if not _is_kernel_error(exc):
+                    raise
                 failed.add('fused')
                 print(f'[TARA-H3] sage fused failed ({exc}); falling back to sage partitions.',flush=True)
         extra = {'reference_biases': biases} if biases else {}
         if backend in (BACKENDS[3], BACKENDS[4], AUTO) and 'sage' not in failed:
             try:
                 return fast.attention(q,k,v,plan,flash=fast.sage_with_lse,**extra)
-            except (ImportError, RuntimeError) as exc:
+            except Exception as exc:
+                if not _is_kernel_error(exc):
+                    raise
                 failed.add('sage')
                 print(f'[TARA-H3] sage partitions failed ({exc}); falling back to flash partitions.',flush=True)
-        return fast.attention(q,k,v,plan,**extra)
+        if 'flash' not in failed:
+            try:
+                return fast.attention(q,k,v,plan,**extra)
+            except Exception as exc:
+                if not _is_kernel_error(exc):
+                    raise
+                failed.add('flash')
+                print(f'[TARA-H3] flash partitions failed ({exc}); falling back to efficient partitions.',flush=True)
+        return fast.attention(q,k,v,plan,flash=fast.efficient_with_lse,**extra)
     def override(original, q, k, v, heads, mask=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
         # Token refiner and other attention paths retain their original backend.
         n = q.shape[-2] if skip_reshape else q.shape[1]
@@ -189,7 +205,9 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
                                                        ctx.cap,getattr(plan,'mass_log',0.0))
                     else:
                         out = fused.attention_rows(q,k,v,times,sa,sb,ta,tb,ctx.strength,ctx.window,ctx.falloff,ctx.cap)
-                except (ImportError, RuntimeError) as exc:
+                except Exception as exc:
+                    if not _is_kernel_error(exc):
+                        raise
                     failed.add('fused_rows')
                     print(f'[TARA-H3] sage fused (per-row) failed ({exc}); using flash augmented.',flush=True)
             if out is None and getattr(plan, 'preserve_mass', False):
