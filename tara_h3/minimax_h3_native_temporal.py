@@ -78,6 +78,99 @@ def dense_backend_selection(override):
 
 
 
+def _latent_pixel_starts(latent_t):
+    starts = [0]
+    for k in range(latent_t):
+        starts.append(starts[-1] + token_drop.FRAME_PER_TOKEN[k % 5])
+    return starts
+
+
+def slice_frames_for_window(frames, window, target_latent_t):
+    if window is None or frames is None:
+        return frames
+    indices = [int(i) for i in window.index_list]
+    if not indices:
+        return frames
+    need = sum(token_drop.frame_groups(target_latent_t))
+    if frames.shape[0] <= need and indices[0] == 0:
+        return frames
+    starts = _latent_pixel_starts(int(window.total_frames))
+    chunks = [frames[starts[i]:starts[i + 1]] for i in indices if starts[i] < frames.shape[0]]
+    if not chunks:
+        return frames
+    out = torch.cat(chunks, dim=0)
+    if 0 < out.shape[0] < need:
+        pad = out[-1:].expand(need - out.shape[0], *out.shape[1:])
+        out = torch.cat([out, pad], dim=0)
+    return out
+
+
+def _ref_layout_key(refs):
+    if not refs:
+        return ()
+    return tuple(
+        (r.get('kind'), r.get('latent_t'), r.get('latent_h'), r.get('latent_w'), r.get('ref_audio_t', 0))
+        for r in refs
+    )
+
+
+def _kf_layout_key(keyframes):
+    if not keyframes:
+        return ()
+    items = []
+    for kf in keyframes:
+        lat = kf.get('latent')
+        aud = kf.get('audio_latent')
+        items.append((
+            kf.get('resolved_frame_index'),
+            tuple(lat.shape[2:]) if lat is not None else None,
+            int(aud.shape[-1]) if aud is not None else None,
+        ))
+    return tuple(items)
+
+
+def _expected_layout_signature(conds):
+    cross_attn = conds.get('c_crossattn')
+    latent_shapes = conds.get('latent_shapes')
+    if cross_attn is None or latent_shapes is None or len(latent_shapes) < 2:
+        return None
+    vs = latent_shapes[0]
+    return (
+        int(cross_attn.shape[1]),
+        int(vs[2]),
+        (int(vs[3]) + 1) // 2 * 2,
+        (int(vs[4]) + 1) // 2 * 2,
+        int(latent_shapes[1][-1]),
+    )
+
+
+def resolve_native_layout(conds, payload, layout_cache=None):
+    native = payload.get('layout')
+    sig = _expected_layout_signature(conds)
+    if native is not None and (sig is None or getattr(native, 'signature', None) == sig):
+        return native
+    if sig is None:
+        raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
+    if native is not None:
+        layout_cls = type(native)
+    else:
+        try:
+            from comfy.ldm.minimax.model import PackedLayout as layout_cls
+        except ImportError as exc:
+            raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.') from exc
+    refs = payload.get('refs')
+    keyframes = payload.get('keyframes')
+    key = (sig, _ref_layout_key(refs), _kf_layout_key(keyframes))
+    if layout_cache is not None and key in layout_cache:
+        return layout_cache[key]
+    rebuilt = layout_cls(*sig, keyframes=keyframes, refs=refs)
+    if layout_cache is not None:
+        if len(layout_cache) >= 16:
+            layout_cache.clear()
+        layout_cache[key] = rebuilt
+    return rebuilt
+
+
 def temporal_layout(native, refs, keyframes, video_index=1, allow_keyframes=False):
     if keyframes and not allow_keyframes:
         raise ValueError('Native temporal mode cannot be combined with Add Guide, first-frame guides or history. Remove those guides.')
@@ -336,19 +429,21 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         sol.native_kernel.prepare_model(model)
     patched = model.clone()
     previous = patched.model_options.get('model_function_wrapper')
-    cache = [None, None]
+    layout_cache = {}
+    cache = {}
     logged = [False]
-    plan_cache = [None, None]
+    sg_logged = [False]
+    plan_cache = {}
     calls = [0]
-    reference_cache = [None, None, None, None]
-    token_cache = [None, None, None, None]
-    free_cache = [None, None]
-    drop_cache = [None, None]
+    reference_cache = {}
+    token_cache = {}
+    free_cache = {}
+    drop_cache = {}
     failed_backends = set()
     if token_drop_share > 0:
         token_drop.install_gather(net)
 
-    def pruned(native, payload, layout, source, target, device):
+    def pruned(native, payload, layout, source, target, device, ctx_window=None):
         refs, videos = payload.get('refs', []), 0
         blk = None
         for ref in refs:
@@ -356,7 +451,8 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
                 videos += 1
                 if videos == video_index:
                     blk = ref
-        keep_src = token_drop.keep_mask(reference_frames.to(device), blk['latent_t'], blk['latent_h']//2, blk['latent_w']//2, token_drop_share)
+        win_frames = slice_frames_for_window(reference_frames, ctx_window, blk['latent_t'])
+        keep_src = token_drop.keep_mask(win_frames.to(device), blk['latent_t'], blk['latent_h']//2, blk['latent_w']//2, token_drop_share)
         if keep_src.numel() != int(source.sum()):
             raise RuntimeError('reference token drop: mask size does not match the motion rows')
         keep = torch.ones(layout.seq_len, dtype=torch.bool)
@@ -369,23 +465,33 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
     def wrapper(model_function, args):
         conds = args.get('c', {})
         payload = conds.get('minimax_payload') or {}
-        native = payload.get('layout')
-        if native is None:
-            raise RuntimeError('Native H3 layout missing. Update ComfyUI and use native AV latent conditioning.')
-        if cache[0] is not native:
-            cache[:] = [native, temporal_layout(native, payload.get('refs', []), payload.get('keyframes'), video_index, allow_keyframes=native_rope)]
-        layout, source, target = cache[1]
+        to = dict(conds.get('transformer_options', {}))
+        ctx_window = to.get('context_window')
+        window_key = tuple(int(i) for i in ctx_window.index_list) if ctx_window is not None else None
+        native = resolve_native_layout(conds, payload, layout_cache)
+        c_key = id(native)
+        c_hit = cache.get(c_key)
+        if c_hit is None or c_hit[0] is not native:
+            if len(cache) >= 16:
+                cache.clear()
+            c_hit = (native, temporal_layout(native, payload.get('refs', []), payload.get('keyframes'), video_index, allow_keyframes=native_rope))
+            cache[c_key] = c_hit
+        layout, source, target = c_hit[1]
         dropping = token_drop_share > 0
         model_native = native
         if dropping:
-            if drop_cache[0] is not native:
+            d_key = (id(native), window_key)
+            d_hit = drop_cache.get(d_key)
+            if d_hit is None or d_hit[0] is not native:
+                if len(drop_cache) >= 16:
+                    drop_cache.clear()
                 dev = args['input'][0].device if isinstance(args['input'], (list, tuple)) else args['input'].device
-                drop_cache[:] = [native, pruned(native, payload, layout, source, target, dev)]
-            layout, source, target, model_native = drop_cache[1]
+                d_hit = (native, pruned(native, payload, layout, source, target, dev, ctx_window=ctx_window))
+                drop_cache[d_key] = d_hit
+            layout, source, target, model_native = d_hit[1]
         frames = torch.unique_consecutive(layout.position_ids[source, 0]).numel()
         bias_strength = effective_strength(strength, int(source.sum()) // max(frames, 1), strength_scale)
         device = args['input'][0].device if isinstance(args['input'], (list, tuple)) else args['input'].device
-        to = dict(conds.get('transformer_options', {}))
         incoming = to.get('optimized_attention_override')
         dense_override, sparse_patch = sparse_compat.selection(to)
         selected_dense = dense_backend_selection(dense_override)
@@ -404,17 +510,37 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
             # runs as one augmented-head-dim FlashAttention pass; strength 0 keeps the selected backend.
             if (bias_strength and cap) or (preserve_mass and reference_mass != 1.0):
                 active_backend = AUGMENTED
-            if plan_cache[0] is not layout:
-                plan_cache[:] = [layout, None]
+            p_key = (id(layout), True)
+            p_hit = plan_cache.get(p_key)
+            if p_hit is None or p_hit[0] is not layout:
+                if len(plan_cache) >= 16:
+                    plan_cache.clear()
+                p_hit = (layout, None)
+                plan_cache[p_key] = p_hit
+            plan = p_hit[1]
             if to.get(binding.OPTION) or to.get(token_weights.OPTION) or sparse_patch is not None:
                 raise ValueError('reference_token_drop does not support Reference Binding, Token Weights or sparse attention yet.')
         elif active_backend == AUGMENTED:
-            if plan_cache[0] is not layout:
-                plan_cache[:] = [layout, None]
-        elif plan_cache[0] is not layout:
-            plan_cache[:] = [layout, fast.make_plan(layout.position_ids,source,target,bias_strength,window,falloff,cap)]
-            plan_cache[1].preserve_mass = preserve_mass
-            plan_cache[1].mass_log = math.log(reference_mass) if preserve_mass else 0.0
+            p_key = (id(layout), True)
+            p_hit = plan_cache.get(p_key)
+            if p_hit is None or p_hit[0] is not layout:
+                if len(plan_cache) >= 16:
+                    plan_cache.clear()
+                p_hit = (layout, None)
+                plan_cache[p_key] = p_hit
+            plan = p_hit[1]
+        else:
+            p_key = (id(layout), False)
+            p_hit = plan_cache.get(p_key)
+            if p_hit is None or p_hit[0] is not layout:
+                if len(plan_cache) >= 16:
+                    plan_cache.clear()
+                new_plan = fast.make_plan(layout.position_ids,source,target,bias_strength,window,falloff,cap)
+                new_plan.preserve_mass = preserve_mass
+                new_plan.mass_log = math.log(reference_mass) if preserve_mass else 0.0
+                p_hit = (layout, new_plan)
+                plan_cache[p_key] = p_hit
+            plan = p_hit[1]
         if preserve_mass and not dropping:
             # one-pass Sage fused kernel with a separate motion-video normalizer (falls back to sage partitions);
             # an explicit flash/sage partitions choice is kept. When Model Sparse Attention (spark-attn / sol-attn)
@@ -428,22 +554,28 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
                 dense_backend = dense_backend if dense_backend in (BACKENDS[0], BACKENDS[3]) else BACKENDS[4]
             else:
                 active_backend = dense_backend if dense_backend in (BACKENDS[0], BACKENDS[3]) else BACKENDS[4]
-        if active_backend == AUGMENTED and not isinstance(plan_cache[1], augmented.LazyPlan):
-            plan_cache[1] = augmented.LazyPlan(layout.position_ids[:, 0].float()/40.0, source, target, bias_strength,
-                                               window, falloff, cap)
+        if active_backend == AUGMENTED and not isinstance(plan, augmented.LazyPlan):
+            plan = augmented.LazyPlan(layout.position_ids[:, 0].float()/40.0, source, target, bias_strength,
+                                      window, falloff, cap)
             # With token drop and a fast backend selected, prefer the per-row Sage fused kernel (INT8, one pass).
-            plan_cache[1].prefer_fused = dropping and (preserve_mass or backend in (AUTO, BACKENDS[3], BACKENDS[4]))
+            plan.prefer_fused = dropping and (preserve_mass or backend in (AUTO, BACKENDS[3], BACKENDS[4]))
             # redistribute with token drop: per-row Sage fused kernel with a separate motion-video normalizer
-            plan_cache[1].preserve_mass = preserve_mass
-            plan_cache[1].mass_log = math.log(reference_mass) if preserve_mass else 0.0
+            plan.preserve_mass = preserve_mass
+            plan.mass_log = math.log(reference_mass) if preserve_mass else 0.0
+            plan_cache[(id(layout), True)] = (layout, plan)
         reference_biases=None
         controls=to.get(binding.OPTION)
         if controls:
             if sparse_patch is not None:
                 raise ValueError('Reference Attention Binding does not support sparse attention yet. Remove Model Sparse Attention for this experiment.')
-            if reference_cache[0] is not layout or reference_cache[1] is not controls or reference_cache[2] != device:
-                reference_cache[:] = [layout,controls,device,binding.build_biases(layout,payload.get('refs',[]),plan_cache[1],controls,device)]
-            reference_biases=reference_cache[3]
+            r_key = (id(layout), id(controls), device, window_key)
+            r_hit = reference_cache.get(r_key)
+            if r_hit is None or r_hit[0] is not layout or r_hit[1] is not controls:
+                if len(reference_cache) >= 16:
+                    reference_cache.clear()
+                r_hit = (layout, controls, binding.build_biases(layout,payload.get('refs',[]),plan,controls,device,context_window=ctx_window))
+                reference_cache[r_key] = r_hit
+            reference_biases=r_hit[2]
             if reference_biases and active_backend not in (BACKENDS[3], BACKENDS[4], AUTO):
                 active_backend=BACKENDS[0]
                 if not logged[0]:
@@ -452,19 +584,25 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         if token_control:
             if sparse_patch is not None:
                 raise ValueError('Token attention weighting does not support Model Sparse Attention yet')
-            if token_cache[0] is not layout or token_cache[1] is not token_control or token_cache[2] != device:
-                token_cache[:] = [layout,token_control,device,token_weights.attention_biases(layout,plan_cache[1],token_control,device)]
-            reference_biases=list(reference_biases or [])+token_cache[3]
+            t_key = (id(layout), id(token_control), device)
+            t_hit = token_cache.get(t_key)
+            if t_hit is None or t_hit[0] is not layout or t_hit[1] is not token_control:
+                if len(token_cache) >= 16:
+                    token_cache.clear()
+                t_hit = (layout, token_control, token_weights.attention_biases(layout,plan,token_control,device))
+                token_cache[t_key] = t_hit
+            reference_biases=list(reference_biases or [])+t_hit[2]
             if active_backend not in (BACKENDS[3], BACKENDS[4], AUTO):active_backend=BACKENDS[0]
             if not logged[0]:print('[TARA-H3 token weights] ACTIVE: prompt text-key logit gains, Flash Partitions; visual rows unchanged.',flush=True)
         if float(args['timestep'].flatten()[0]) >= bias_sigma_min:
-            to['optimized_attention_override'] = attention_override(ctx,reference_biases=reference_biases, previous=incoming, backend=active_backend, plan=plan_cache[1], log_first=not logged[0], sparse_patch=sparse_patch, dense_backend=dense_backend,
+            to['optimized_attention_override'] = attention_override(ctx,reference_biases=reference_biases, previous=incoming, backend=active_backend, plan=plan, log_first=not logged[0], sparse_patch=sparse_patch, dense_backend=dense_backend,
                                                                     blocks=(bias_block_start, bias_block_end), failed=failed_backends)
         copied = dict(args, c=dict(conds, minimax_payload=dict(payload, layout=model_native if native_rope else layout), transformer_options=to))
         if not logged[0]:
             rows = int(source.sum()) // max(frames, 1)
             scale_note = f' (auto from {strength:g}: {rows} reference rows/frame, {TRAIN_MOTION_ROWS} in training)' if bias_strength != strength else ''
-            print(f'[TARA-H3] {core.VERSION}: <Video {video_index}>, {int(source.sum())} motion rows; {"native RoPE, bias on the aligned clock" if native_rope else "temporal RoPE aligned"}; soft window={window}s strength={bias_strength:.2f}{scale_note} cap={cap}; images remain native; Add Guide {"kept (native)" if payload.get("keyframes") else "OFF"}; backend={"sage fused, per-row times (token drop)" if getattr(plan_cache[1], "prefer_fused", False) and fused is not None else active_backend}; packed_rows={layout.seq_len}', flush=True)
+            win_note = f'; context_window={len(ctx_window.index_list)}/{ctx_window.total_frames} latents' if ctx_window is not None else ''
+            print(f'[TARA-H3] {core.VERSION}: <Video {video_index}>, {int(source.sum())} motion rows; {"native RoPE, bias on the aligned clock" if native_rope else "temporal RoPE aligned"}; soft window={window}s strength={bias_strength:.2f}{scale_note} cap={cap}; images remain native; Add Guide {"kept (native)" if payload.get("keyframes") else "OFF"}; backend={"sage fused, per-row times (token drop)" if getattr(plan, "prefer_fused", False) and fused is not None else active_backend}; packed_rows={layout.seq_len}{win_note}', flush=True)
             if sparse_patch is not None:
                 if sparse_compat.is_spark(sparse_patch):
                     print('[TARA-H3] spark-attn uses the native one-pass Kitchen extension (falls back to dense when unavailable). Watch for Kitchen ONE-PASS spark kernel ACTIVE.', flush=True)
@@ -481,10 +619,17 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         sigma=float(args['timestep'].flatten()[0])
         if structure_guidance > 1.0 and sigma >= structure_sigma_min:
             # Second pass without the motion video and without the temporal patch (no source rows to bias).
-            if free_cache[0] is not native:
-                free_cache[:] = [native, structure_free_payload(payload, native, video_index)]
-                print(f'[TARA-H3] structure guidance w={structure_guidance:g} at sigma >= {structure_sigma_min:g}: one extra pass without <Video {video_index}> per step', flush=True)
-            free_args = dict(args, c=dict(conds, minimax_payload=free_cache[1]))
+            f_key = id(native)
+            f_hit = free_cache.get(f_key)
+            if f_hit is None or f_hit[0] is not native:
+                if len(free_cache) >= 16:
+                    free_cache.clear()
+                f_hit = (native, structure_free_payload(payload, native, video_index))
+                free_cache[f_key] = f_hit
+                if not sg_logged[0]:
+                    print(f'[TARA-H3] structure guidance w={structure_guidance:g} at sigma >= {structure_sigma_min:g}: one extra pass without <Video {video_index}> per step', flush=True)
+                    sg_logged[0] = True
+            free_args = dict(args, c=dict(conds, minimax_payload=f_hit[1]))
             free = previous(model_function, free_args) if previous else model_function(free_args['input'], free_args['timestep'], **free_args['c'])
             result = structure_guided(result, free, structure_guidance)
         if calls[0]<=2:

@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tara_h3'))
@@ -111,3 +112,40 @@ def test_efficient_with_lse_slices_padded_lse(monkeypatch):
     assert lse.shape == (1, 2, 11)
     assert lse.dtype == torch.float32
     torch.testing.assert_close(lse, lse_padded[..., :11].float())
+
+
+def _fake_sage_module(monkeypatch, fn):
+    import sys
+    import types
+
+    mod = types.ModuleType('sageattention')
+    mod.sageattn = fn
+    monkeypatch.setitem(sys.modules, 'sageattention', mod)
+
+
+def test_sage_with_lse_single_tensor_raises_runtime_error(monkeypatch):
+    q = torch.zeros(1, 2, 4, 8)
+    _fake_sage_module(monkeypatch, lambda *a, **k: q)
+    with pytest.raises(RuntimeError, match='ignored return_lse=True'):
+        node.fast.sage_with_lse(q, q, q)
+
+
+def test_sage_with_lse_type_error_raises_runtime_error(monkeypatch):
+    q = torch.zeros(1, 2, 4, 8)
+
+    def old_sage(*a, **k):
+        raise TypeError("unexpected keyword argument 'return_lse'")
+
+    _fake_sage_module(monkeypatch, old_sage)
+    with pytest.raises(RuntimeError, match='does not support return_lse=True'):
+        node.fast.sage_with_lse(q, q, q)
+
+
+def test_sage_with_lse_returns_out_and_fp32_lse(monkeypatch):
+    q = torch.zeros(1, 2, 4, 8)
+    lse_in = torch.ones(1, 2, 4, dtype=torch.float64)
+    _fake_sage_module(monkeypatch, lambda *a, **k: (q, lse_in))
+    out, lse = node.fast.sage_with_lse(q, q, q)
+    assert out is q
+    assert lse.dtype == torch.float32
+    torch.testing.assert_close(lse, lse_in.float())

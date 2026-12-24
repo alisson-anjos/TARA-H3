@@ -1120,7 +1120,8 @@ class LFH3LocalMassControl:
         tara_sg_active = bool(tara_marker and float(tara_marker.get("structure_guidance", 1.0)) > 1.0)
         video_index = int(tara_marker.get("video_index", 1)) if tara_marker else 1
         step = _StepCounter()
-        free_cache = [None, None]
+        layout_cache = {}
+        free_cache = {}
         fb_state = {
             "ref_norm": None,
             "dl_override": None,
@@ -1247,6 +1248,13 @@ class LFH3LocalMassControl:
 
             img_spans = []
             lay = payload.get("layout")
+            if lay is None and isinstance(payload, dict):
+                try:
+                    from . import minimax_h3_native_temporal as nt
+
+                    lay = nt.resolve_native_layout(args["c"], payload, layout_cache)
+                except RuntimeError:
+                    lay = None
             refs = payload.get("refs") or []
             need_img_spans = (
                 float(pic_boost) > 0.0
@@ -1380,12 +1388,28 @@ class LFH3LocalMassControl:
             if not is_large_hero and step_in_range and fb_state["pb_override"] is not None:
                 eff_pic_boost = (float(cur_pic_boost) + fb_state["pb_override"]).clamp(max=3.0)
 
+            w_active = w
+            w_soft_active = w_soft
+            w3_shape_active = w3_shape
+            cur_dl_active = cur_dl if mass_active else 0.0
+            win_ctx = (args["c"].get("transformer_options") or {}).get("context_window")
+            if win_ctx is not None and w3.ndim == 3:
+                win_idx = [int(i) for i in win_ctx.index_list]
+                if win_idx and max(win_idx) < int(w3.shape[0]):
+                    w3_active = w3[win_idx]
+                    w_active = w3_active.reshape(-1)
+                    if w_soft is not None and w_soft.numel() == w.numel():
+                        w_soft_active = w_soft.reshape(w3.shape)[win_idx].reshape(-1)
+                    w3_shape_active = tuple(w3_active.shape)
+                    if torch.is_tensor(cur_dl_active) and cur_dl_active.numel() == w.numel():
+                        cur_dl_active = cur_dl_active.reshape(w3.shape)[win_idx].reshape(-1)
+
             c = _MASS_ST["ctrl"] = {
                 "on": is_on,
-                "w": w,
-                "w_soft": w_soft,
-                "w3_shape": w3_shape,
-                "delta_log": cur_dl if mass_active else 0.0,
+                "w": w_active,
+                "w_soft": w_soft_active,
+                "w3_shape": w3_shape_active,
+                "delta_log": cur_dl_active,
                 "kv_key": cur_kv_k,
                 "kv_val": cur_kv_v,
                 "v_blur_k": cur_v_blur_k,
@@ -1425,17 +1449,28 @@ class LFH3LocalMassControl:
             if cur_eff_sg > 1.0 and not tara_sg_active and sigma >= float(sg_sigma_min):
                 conds = args["c"]
                 payload = conds.get("minimax_payload")
-                native = payload.get("layout") if isinstance(payload, dict) else None
                 from . import minimax_h3_native_temporal as nt
 
+                native = None
+                if isinstance(payload, dict):
+                    try:
+                        native = nt.resolve_native_layout(conds, payload, layout_cache)
+                    except RuntimeError:
+                        native = None
+
                 if payload is not None and native is not None:
-                    if free_cache[0] is not native:
-                        free_cache[:] = [native, nt.structure_free_payload(payload, native, video_index)]
+                    f_key = id(native)
+                    f_hit = free_cache.get(f_key)
+                    if f_hit is None or f_hit[0] is not native:
+                        if len(free_cache) >= 16:
+                            free_cache.clear()
+                        f_hit = (native, nt.structure_free_payload(payload, native, video_index))
+                        free_cache[f_key] = f_hit
                         print(
                             f"[TARA-H3 LocalMass] auto structure guidance w={cur_eff_sg:g} at sigma >= {sg_sigma_min:g}",
                             flush=True,
                         )
-                    free_args = dict(args, c=dict(conds, minimax_payload=free_cache[1]))
+                    free_args = dict(args, c=dict(conds, minimax_payload=f_hit[1]))
                     free = fn(free_args["input"], free_args["timestep"], **free_args["c"])
                     result = nt.structure_guided(result, free, cur_eff_sg)
 

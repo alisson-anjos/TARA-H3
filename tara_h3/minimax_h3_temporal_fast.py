@@ -58,7 +58,13 @@ def flash_with_lse(q,k,v):
 def sage_with_lse(q,k,v):
     # SageAttention returns the natural-log normalizer like FlashAttention (INT8 QK, ~sage dense accuracy).
     from sageattention import sageattn
-    out,lse=sageattn(q.contiguous(),k.contiguous(),v.contiguous(),tensor_layout='HND',return_lse=True)
+    try:
+        result=sageattn(q.contiguous(),k.contiguous(),v.contiguous(),tensor_layout='HND',return_lse=True)
+    except TypeError as exc:
+        raise RuntimeError(f'Installed sageattention does not support return_lse=True ({exc}); upgrade to SageAttention 2.x.') from exc
+    if not isinstance(result,(tuple,list)) or len(result)!=2 or result[1] is None:
+        raise RuntimeError('Installed sageattention ignored return_lse=True (did not return (out, lse)); upgrade to SageAttention 2.x.')
+    out,lse=result
     return out,lse.float()
 
 
