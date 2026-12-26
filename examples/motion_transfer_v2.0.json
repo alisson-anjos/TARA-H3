@@ -2533,9 +2533,9 @@
      ]
     }
    ],
-   "title": "Get_reference_video",
+   "title": "Get_first_pass_result_frames",
    "widgets_values": [
-    "reference_video"
+    "first_pass_result_frames"
    ],
    "color": "#2a363b",
    "bgcolor": "#3f5159"

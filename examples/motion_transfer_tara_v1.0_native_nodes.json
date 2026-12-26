@@ -2784,7 +2784,7 @@
           ]
         }
       ],
-      "title": "Get_reference_video",
+      "title": "Get_first_pass_result_frames",
       "properties": {
         "Node name for S&R": "GetNode",
         "aux_id": "kijai/ComfyUI-KJNodes",
@@ -2795,7 +2795,7 @@
         }
       },
       "widgets_values": [
-        "reference_video"
+        "first_pass_result_frames"
       ],
       "widgets_values_named": {
         "Constant": "reference_video"
