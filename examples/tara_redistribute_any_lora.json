@@ -496,6 +496,7 @@
     0,
     "redistribute (any LoRA)",
     1,
+    "auto",
     true,
     ""
    ],

@@ -2,7 +2,7 @@
 
 TARA can run on several attention kernels. **You normally do not have to choose:** with `attention_backend = auto (fastest)` in redistribute mode, the node times the available kernels once on the first block, uses the best one, and shows the result in the *Kernel speed* panel.
 
-> **The timings and memory on this page were measured with a newer build of the temporal kernel that is not released yet.** With the kernel that v0.8.0 downloads today, `kitchen full` and spark-attn are slower than shown (spark-attn is about half as fast), and `auto` picks sage fused when it is installed and faster. TARA will download the newer kernel by itself after an update.
+> The timings and memory on this page need **TARA 0.8.1 or newer**, which downloads a temporal kernel about twice as fast as before. Restart ComfyUI after updating. If an older official kernel is installed in Comfy Kitchen, TARA uses the new one instead. Only the RTX 5090 (Linux) was tested on a real GPU; the builds for other cards passed the automatic checks only.
 
 ## Which kernels keep the full attention?
 
@@ -30,12 +30,12 @@ These are synthetic attention inputs, and other GPUs can give a different order.
 
 Total time for real 10 s videos on the same GPU (Pika turbo, 6 steps, context windows on, models already loaded):
 
-| Video size | v0.7.12 with spark-attn | v0.8.0 `auto` with the newer kernel |
+| Video size | v0.7.12 with spark-attn | v0.8.1 `auto` |
 |---|---|---|
 | 512 × 288 | 71 to 73 s | 41 to 47 s |
 | 864 × 480 | 262 s | 165 s |
 
-With `use connected`, v0.8.0 gives the same pixels as v0.7.12 for the same seed. `auto` normally picks full attention, so the same seed gives a slightly different video.
+With `use connected`, v0.8.1 gives the same pixels as v0.7.12 for the same seed. `auto` normally picks full attention, so the same seed gives a slightly different video.
 
 Why the gain is small: TARA always computes the reference tokens in full, and with a motion video they are a large part of the sequence. There is not much left to skip.
 

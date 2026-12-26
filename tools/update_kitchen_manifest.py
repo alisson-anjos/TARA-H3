@@ -52,6 +52,13 @@ for item in tree:
         continue
     data = fetch(f'https://raw.githubusercontent.com/{REPO}/{commit}/{path_}')
     sources.append({'path': path_, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)})
+# Older official versions, by binary and by main source, so an outdated install is replaced (see newer_release).
+MAIN = 'sol_attn_exact_temporal.cu'
+known = set(manifest.get('superseded', []))
+known.update(b['sha256'] for b in manifest['binaries'])
+known.update(x['sha256'] for x in manifest['sources'] if x['path'].endswith('/' + MAIN))
+current = {b['sha256'] for b in binaries} | {x['sha256'] for x in sources}
+manifest['superseded'] = sorted(known - current)
 manifest.update(release_tag=tag, source_commit=commit, binaries=binaries, sources=sorted(sources, key=lambda x: x['path']))
 path.write_text(json.dumps(manifest, indent=2) + '\n')
 

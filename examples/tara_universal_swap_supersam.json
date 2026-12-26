@@ -314,7 +314,7 @@
         "aux_id": "alisson-anjos/TARA-H3",
         "ver": "697d8197fc3b0ebf9cf24c0c651cb8448cc5b486",
         "Node name for S&R": "TARAH3TemporalAlignment",
-        "bfs_tara_preview": true,
+        "bfs_tara_preview": false,
         "ue_properties": {
           "widget_ue_connectable": {},
           "input_ue_unconnectable": {},
@@ -663,6 +663,7 @@
         0,
         "redistribute (any LoRA)",
         1,
+        "auto",
         false,
         ""
       ]

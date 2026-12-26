@@ -12403,6 +12403,7 @@
         0,
         "content (TARA LoRA)",
         1.0,
+        "auto",
         true,
         ""
       ],

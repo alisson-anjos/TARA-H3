@@ -73,7 +73,8 @@
       "bias_sigma_min": 0.0,
       "reference_token_drop": 0.0,
       "reference_mode": "redistribute (any LoRA)",
-      "reference_mass": 1.0
+      "reference_mass": 1.0,
+      "sparse_attention": "auto"
     }
   },
   "7": {
