@@ -69,4 +69,27 @@ With **Show TARA preview** on, the node shows two panels while it generates:
 
 The numbers come from the attention of the current run. They measure timing, not image quality. Turning the preview off hides both panels and does not change the video.
 
+### Inference metrics
+
+Turn on **Show inference metrics** (off by default, and independent of the preview) to see the time and memory of the sampler run:
+
+- **Total time:** the whole sampler run, with model loading. Text encoding and video decoding are not included.
+- **Time left** while it runs, then **Per second of video:** total time divided by the length of the video.
+- **Per step** and **First step:** the average leaves out the first step, which also loads the model and measures the kernels.
+- **Peak VRAM** and **Peak RAM:** the highest use of the whole GPU and of system memory, other programs included. ComfyUI keeps models loaded while there is room, so a high VRAM value is normal and is not the minimum needed.
+
+The panel also shows the attention that really ran, the size of the video and the time of the previous finished run, to compare settings. It only observes: the video does not change. If sparse attention covered only some blocks or steps, each kernel is listed with its share.
+
+The copy icon copies the metrics as Markdown text, ready to paste in a chat or an issue: time, memory, GPU, attention, TARA settings and version. It does not include your prompt or file names.
+
+### Block activity
+
+Turn on **Show block activity** (off by default) to follow the 50 blocks of H3 while the model runs:
+
+- **Attention on the guide:** a taller bar means that the block looks at the guide more, compared with the other blocks.
+- **On the right moment:** a stronger color means that more of that attention goes to the matching moment of the guide, without TARA and with it. The tooltip shows the numbers and the difference.
+- The block being computed is highlighted. Dimmed columns still show the previous step. Dark columns are blocks outside `bias_block_start` / `bias_block_end`.
+
+This shows where each block looks, not how much it matters for the quality. Use it to choose ranges to test. Each step reads one row per output frame in each block, and nothing is read while the switch is off.
+
 If the panels do not appear after an update, restart ComfyUI and reload the browser page with Ctrl+F5.

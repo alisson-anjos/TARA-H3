@@ -6,6 +6,9 @@ tara_h3/minimax_h3_temporal_triton.py is derived from SageAttention
 Copyright (c) 2024 by SageAttention team, licensed under the Apache License 2.0.
 It reuses SageAttention's per-block INT8 quantization at runtime.
 
+web/js/vendor/vue.esm-browser.prod.mjs is Vue 3.5.13 (https://github.com/vuejs/core),
+Copyright (c) 2018-present Yuxi (Evan) You and Vue contributors, licensed under the MIT License.
+
 The optional one-pass Kitchen/Sol extension is downloaded on first use from
 https://github.com/alisson-anjos/comfy-kitchen (verified release bytes); its own
 LICENSE and NOTICE are downloaded alongside it.
