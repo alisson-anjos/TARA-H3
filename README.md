@@ -9,7 +9,7 @@ TARA-H3 lets the generated video follow a reference video *in time* while keepin
 
 It adds no learned layers. The default `reference_mode = redistribute (any LoRA)` works with the base model and any LoRA; see [TARA without a TARA LoRA](#tara-without-a-tara-lora-redistribute). With a LoRA trained with the same policy, `content (TARA LoRA)` is also available; see [Training](#training).
 
-> **TARA is not a specific LoRA.** It is a generic mechanism for time-aligning a reference video with the generated video. The examples and measurements in this repository use one LoRA trained with it, *Motion Transfer TARA v1.0* (replace the performer of the reference video with the subject of a picture). Its results reflect that task and that training run (data, length, resolution, steps), not limits of TARA itself; a differently or better trained LoRA can behave differently, and a poorly trained one will look worse with or without TARA. For example, the drift on 10 s clips reflects a LoRA trained only on 4.5 s clips. The same training code can train any task where the output should follow a reference video in time (motion transfer, character or object replacement, restyling, relighting, effects, ...).
+> **TARA is not a specific LoRA.** It is a generic mechanism for time-aligning a reference video with the generated video. Most measurements in this repository use one LoRA trained with it, *Motion Transfer TARA v1.0* (replace the performer of the reference video with the subject of a picture). Its results reflect that task and that training run (data, length, resolution, steps), not limits of TARA itself; a differently or better trained LoRA can behave differently, and a poorly trained one will look worse with or without TARA. For example, the drift on 10 s clips reflects a LoRA trained only on 4.5 s clips. The same training code can train any task where the output should follow a reference video in time (motion transfer, character or object replacement, restyling, relighting, effects, ...).
 
 The full method, equations, numerical checks and limitations are in the technical report: [research/README.md](research/README.md).
 
@@ -60,7 +60,7 @@ The bias is the same in every backend; only the kernel changes. The default pick
 
 | `attention_backend` | How | Needs |
 |---|---|---|
-| **auto (fastest)** (default) | Kitchen one-pass when a verified binary exists for the GPU, otherwise sage fused, then the partition backends | — |
+| **auto (fastest)** (default) | In `redistribute` mode, times the available kernels once on your GPU and uses the best one. In the other modes, Kitchen one-pass, then sage fused, then the partition backends | — |
 | sage fused (triton) | One SageAttention Triton pass; the bias is computed inside the kernel, only on reference-key tiles of target-query rows | `sageattention` + `triton` |
 | sage partitions | Exact log-sum-exp merge of SageAttention partitions | `sageattention` |
 | flash partitions | Exact log-sum-exp merge of FlashAttention partitions | PyTorch CUDA |
@@ -70,7 +70,11 @@ The bias is the same in every backend; only the kernel changes. The default pick
 
 **Kitchen one-pass kernel availability.** Prebuilt binaries (built per commit by CI, SHA-256 pinned in `tara_h3/h3_temporal_binaries.json`) cover Linux sm80/86/89/90/100/120 and Windows sm86/89/120. On any other NVIDIA GPU (sm80 or newer) with a CUDA toolkit installed, TARA-H3 builds the kernel once for that GPU from source files pinned by SHA-256 at the same commit (`nvcc` from `CUDA_HOME`/`CUDA_PATH` or `PATH`; on Windows also `cl`, e.g. from an "x64 Native Tools" prompt) and caches it. Set `TARA_H3_TEMPORAL_LOCAL_BUILD=0` to skip local builds, `TARA_H3_TEMPORAL_AUTO_INSTALL=0` to skip the kernel entirely, `TARA_H3_TEMPORAL_CACHE_DIR` to move the cache. Without either, auto uses sage fused (Triton compiles it on first use).
 
-Fallback chain for auto: Kitchen one-pass → sage fused → sage partitions → flash partitions; each failure is logged once. With **Model Sparse Attention (sol-attn)** connected, TARA uses the sol one-pass kernel with the bias fused in (and the dense chain for steps/blocks that sol leaves dense). With `strength 0` only the clock alignment remains and the selected backend runs unchanged.
+The kernel is downloaded on first use into its own cache folder and is only used by TARA; it does not change ComfyUI's default attention. A kernel that is missing or fails is skipped and logged once.
+
+**Sparse attention.** TARA works with one **Model Sparse Attention** node (sol-attn or spark-attn), and `sparse_attention` decides what to do with it: `auto` uses it only when it is at least 20 % faster than full attention, `use connected` always uses it, `off (dense)` never does. It is optional, and with TARA the gain is small. The Motion Transfer v2.0 workflow already contains one, so you do not need to add another. If several are connected, TARA uses the last one, ignores the others and says so in the log (v0.8.2 or newer).
+
+With `strength 0` only the clock alignment remains and the selected backend runs unchanged.
 
 ## TARA without a TARA LoRA (redistribute)
 
@@ -78,7 +82,7 @@ How it works, with illustrations: [docs/TARA_REDISTRIBUTE.md](docs/TARA_REDISTRI
 
 Which attention kernel is fastest, and why sparse attention helps little with TARA: [docs/ATTENTION_KERNELS.md](docs/ATTENTION_KERNELS.md).
 
-`reference_mode = redistribute (any LoRA)` works with the base model and any LoRA that takes the video as `<Video N>`, including the TARA LoRA. The motion video keeps its native RoPE positions, so the model does not copy it the way it does under the shared clock. The temporal bias (on the aligned clock) then only **reorders** the attention that the output gives the motion video in time; the **total** share of that attention stays the native one (the motion keys' unbiased logsumexp). The output therefore looks at the right moment of the reference without leaning on it more than native H3. `reference_mass` scales that share (1 = native; lower follows the prompt more but invents more). It runs on a one-pass Sage Triton kernel that keeps a separate unbiased normalizer for the motion video (a full render is about 15 % faster than on the partition backends and about 15 % slower than `bias only` on the Kitchen one-pass); it combines with token drop (`reference_token_drop` or the Reference Token Drop node), which brings a render to about 30 s at 50 % drop. Add Guide keyframes are kept.
+`reference_mode = redistribute (any LoRA)` works with the base model and any LoRA that takes the video as `<Video N>`, including the TARA LoRA. The motion video keeps its native RoPE positions, so the model does not copy it the way it does under the shared clock. The temporal bias (on the aligned clock) then only **reorders** the attention that the output gives the motion video in time; the **total** share of that attention stays the native one (the motion keys' unbiased logsumexp). The output therefore looks at the right moment of the reference without leaning on it more than native H3. `reference_mass` scales that share (1 = native; lower follows the prompt more but invents more). It runs in one pass, on the Kitchen kernel or on the Sage Triton kernel, whichever is faster on your GPU. It combines with token drop (`reference_token_drop` or the Reference Token Drop node). Add Guide keyframes are kept.
 
 Body-pose correlation with the reference (DWPose, 107 frames, clips with hard cuts):
 
@@ -112,7 +116,7 @@ On a second multi-shot clip (2 seeds) the face blur raised the swap in the first
 
 Few seeds per setup; treat the numbers as indicative.
 
-`bias only (any LoRA)` is the same without the mass preservation. It is slightly faster (Kitchen one-pass) and aligns as well, but the bias concentrates the attention on the matching reference frame, which makes the base model copy the video more (weaker edits without an editing LoRA). Prefer `redistribute` (the default); with a TARA-trained LoRA, `content` and `redistribute` are close.
+`bias only (any LoRA)` is the same without the mass preservation. It aligns as well, but the bias concentrates the attention on the matching reference frame, which makes the base model copy the video more (weaker edits without an editing LoRA). Prefer `redistribute` (the default); with a TARA-trained LoRA, `content` and `redistribute` are close.
 
 ## Reference token drop (experimental)
 
@@ -136,6 +140,10 @@ With strength > 0 the bias runs in the sage fused kernel reading a time per toke
 | custom | `bias_block_start`, `bias_block_end`, `bias_sigma_min` | |
 
 ## Speed
+
+Current numbers for the default `redistribute` mode are in [docs/ATTENTION_KERNELS.md](docs/ATTENTION_KERNELS.md). On an RTX 5090, a 10 s video at 512 × 288 takes 41 to 47 s with v0.8.1, against 71 to 73 s before.
+
+**Older measurements** (`content` mode, before the v0.8.1 kernel):
 
 RTX 5090, MiniMax H3 Ref2VA INT8, DMD 8 steps, 416x736, 107 frames, one reference picture plus one reference video. Seconds per sampling step, same seed:
 
@@ -164,17 +172,20 @@ Without the TARA LoRA, the base Ref2VA model reproduces the reference video's co
 
 ## Install
 
+In **ComfyUI Manager**, search for `TARA-H3`. If it does not show up, clone it:
+
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/alisson-anjos/TARA-H3
-pip install sageattention triton   # optional, for the fastest backends
 ```
+
+Restart ComfyUI. The TARA kernel for your GPU (a few MB) is downloaded and verified on first use, and replaced when an update brings a new one. `sageattention` and `triton` are optional: they add more kernels to choose from.
 
 Example workflows are in [examples/](examples/); [`motion_transfer_v2.0.json`](examples/motion_transfer_v2.0.json) is the complete [Motion Transfer v2.0](https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI) workflow with TARA. [`tara_redistribute_any_lora.json`](examples/tara_redistribute_any_lora.json) (API format: [`.api.json`](examples/tara_redistribute_any_lora.api.json)) is the minimal any-LoRA setup (Ref2VA + turbo LoRA + your LoRA + TARA in redistribute mode; drag it onto the ComfyUI canvas). They use the TARA-H3 node IDs (`TARAH3TemporalAlignment`, ...). The same nodes also ship in ComfyUI-BFSNodes under their `BFS...` IDs for now.
 
 ## Training
 
-TARA-H3 needs a LoRA trained with the same clock alignment and bias. The training implementation is in the ai-toolkit fork:
+The default `redistribute` mode needs no special LoRA. The `content (TARA LoRA)` mode needs one trained with the same clock alignment and bias. That training implementation is in the ai-toolkit fork:
 
 - Snapshot: [ai-toolkit @ tara-h3-v0.1.0](https://github.com/alisson-anjos/ai-toolkit/tree/tara-h3-v0.1.0)
 - Policy and layout: [`toolkit/h3_native_temporal.py`](https://github.com/alisson-anjos/ai-toolkit/blob/tara-h3-v0.1.0/toolkit/h3_native_temporal.py)

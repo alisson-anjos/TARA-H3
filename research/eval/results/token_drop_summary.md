@@ -17,7 +17,7 @@ Each video shows the reference, native H3, then TARA with 0 / 50 / 70 % drop; th
 seconds per step and total render time are under each output (totals marked "incl. recompile" contain ComfyUI's
 one-time recompilation for a new sequence length).
 
-![w_couple, full TARA with 0/50/70 % token drop]({M}w_couple_s2.jpg)
+![w_couple, full TARA with 0/50/70 % token drop](../../../docs/media/token_drop/w_couple_s2.jpg)
 
 - Full TARA (strength 2): [cu_shots](../../../docs/media/token_drop/cu_shots_s2.mp4) · [w_dance](../../../docs/media/token_drop/w_dance_s2.mp4) · [w_couple](../../../docs/media/token_drop/w_couple_s2.mp4) · [long_dance](../../../docs/media/token_drop/long_dance_s2.mp4) · [long_wide](../../../docs/media/token_drop/long_wide_s2.mp4)
 - TARA clock only (strength 0): [cu_shots](../../../docs/media/token_drop/cu_shots_s0.mp4) · [w_dance](../../../docs/media/token_drop/w_dance_s0.mp4) · [w_couple](../../../docs/media/token_drop/w_couple_s0.mp4) · [long_dance](../../../docs/media/token_drop/long_dance_s0.mp4) · [long_wide](../../../docs/media/token_drop/long_wide_s0.mp4)

@@ -51,13 +51,13 @@ Inside the reference the weights are the biased softmax; their sum is the native
 
 ## How it runs
 
-The default `attention_backend = auto` runs it in one pass. A Sage INT8 Triton kernel walks over the keys once and keeps three running sums per query:
+The default `attention_backend = auto` runs it in one pass, on the Kitchen CUDA kernel or on the Sage Triton kernel, whichever is faster on your GPU (see [ATTENTION_KERNELS.md](ATTENTION_KERNELS.md)). The Sage INT8 Triton kernel walks over the keys once and keeps three running sums per query:
 
 - everything outside the reference;
 - the reference with the penalty (weights and values);
 - the reference without the penalty (normalizer only).
 
-It merges them at the end with the formula above. It matches an exact float64 dense reference in the tests (INT8 noise only, same as the other Sage backends). A full 107-frame 416x736 render takes about 39 s on an RTX 5090, against about 34 s for `bias only` on the Kitchen one-pass kernel and 45-48 s on the partition backends. With token drop (`reference_token_drop` or the Reference Token Drop node) the same kernel reads a time per kept row; at 50 % drop a render takes about 30 s, with body-pose correlation 0.95-0.97 against 0.97 without drop.
+It merges them at the end with the formula above. It matches an exact float64 dense reference in the tests (INT8 noise only, same as the other Sage backends). Before v0.8.1, a full 107-frame 416x736 render took about 39 s on an RTX 5090, against about 34 s for `bias only` on the Kitchen one-pass kernel and 45-48 s on the partition backends. With token drop (`reference_token_drop` or the Reference Token Drop node) the same kernel reads a time per kept row; at 50 % drop a render takes about 30 s, with body-pose correlation 0.95-0.97 against 0.97 without drop.
 
 ## Results
 
