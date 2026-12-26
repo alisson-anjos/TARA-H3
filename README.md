@@ -13,7 +13,17 @@ It adds no learned layers. The default `reference_mode = redistribute (any LoRA)
 
 The full method, equations, numerical checks and limitations are in the technical report: [research/README.md](research/README.md).
 
-## Example
+## Examples
+
+![Guide videos and the results with TARA: burger to coxinha, cat and dog to rabbit and tortoise, lemon soda to guarana](docs/media/motion_transfer_v2_showcase.gif)
+
+Each pair shows the guide video and the result with TARA and the [Motion Transfer v2.0 LoRA](https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI). The workflow is [`examples/motion_transfer_v2.0.json`](examples/motion_transfer_v2.0.json).
+
+### With and without TARA
+
+![Guide, LoRA only, LoRA with TARA](docs/media/motion_transfer_v2_with_without_tara.gif)
+
+Same prompt, pictures, LoRA and seed. Without TARA the next shot shows up inside the liquid close-up; with TARA the cut stays where the guide has it. This LoRA already follows the guide well, so in many scenes the difference is small. TARA matters more without a motion LoRA, or with one that drifts, as below.
 
 ![reference video, native MiniMax H3, TARA](docs/media/tara_vs_native_couple.gif)
 

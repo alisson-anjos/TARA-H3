@@ -2,3 +2,5 @@ docs/media/
 research/
 tests/
 .github/
+tools/update_kitchen_manifest.py
+tools/verify_kitchen_manifest.py
