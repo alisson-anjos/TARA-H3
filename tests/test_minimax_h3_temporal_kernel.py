@@ -62,6 +62,7 @@ def test_older_installed_kernel_is_replaced_only_when_known_and_available(monkey
  monkeypatch.setattr(torch.cuda,'get_device_capability',lambda d=None:(12,0))
  known=[bridge.bootstrap.digest(binary if old=='binary' else source)] if old else []
  monkeypatch.setitem(bridge.bootstrap.MANIFEST,'superseded',known)
+ monkeypatch.setattr(bridge,'_INSTALLED',{})
  new=ModuleType('new');calls=[]
  monkeypatch.setattr(bridge.bootstrap,'ensure',lambda d:calls.append(d) or (new if online else None))
  q=SimpleNamespace(device=torch.device('cuda'))
