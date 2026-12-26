@@ -2,6 +2,8 @@
 
 TARA can run on several attention kernels. **You normally do not have to choose:** with `attention_backend = auto (fastest)` in redistribute mode, the node times the available kernels once on the first block, uses the best one, and shows the result in the *Kernel speed* panel.
 
+> **The timings and memory on this page were measured with a newer build of the temporal kernel that is not released yet.** With the kernel that v0.8.0 downloads today, `kitchen full` and spark-attn are slower than shown (spark-attn is about half as fast), and `auto` picks sage fused when it is installed and faster. TARA will download the newer kernel by itself after an update.
+
 ## Which kernels keep the full attention?
 
 | Kernel | Attention | Needs |
@@ -28,7 +30,7 @@ These are synthetic attention inputs, and other GPUs can give a different order.
 
 Total time for real 10 s videos on the same GPU (Pika turbo, 6 steps, context windows on, models already loaded):
 
-| Video size | v0.7.12 with spark-attn | v0.8.0 `auto` |
+| Video size | v0.7.12 with spark-attn | v0.8.0 `auto` with the newer kernel |
 |---|---|---|
 | 512 × 288 | 71 to 73 s | 41 to 47 s |
 | 864 × 480 | 262 s | 165 s |

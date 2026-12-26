@@ -107,7 +107,7 @@ app.registerExtension({
       const kernelTitle = document.createElement("div"), kernelBody = document.createElement("div");
       kernelTitle.style.cssText = "display:flex;justify-content:space-between;margin-bottom:4px;font-size:12px";
       const kernelName = document.createElement("b"), kernelInfo = document.createElement("span");
-      kernelName.textContent = "TARA · Kernel speed"; kernelInfo.style.color = "#8ea3d8"; 
+      kernelName.textContent = "TARA · Kernel speed"; kernelInfo.style.color = "#8ea3d8";
       kernelTitle.append(kernelName, kernelInfo); kernelHost.append(kernelTitle, kernelBody);
       kernelBody.textContent = "The first run measures every kernel on this GPU and picks the fastest one.";
       const lanes = [["before", "native", "#ff9a6b"], ["after", "tara", "#4fe3ce"]];
