@@ -19,11 +19,9 @@ The full method, equations, numerical checks and limitations are in the technica
 
 Each pair shows the guide video and the result with TARA and the [Motion Transfer v2.0 LoRA](https://huggingface.co/Alissonerdx/Minimax-H3-ComfyUI). The workflow is [`examples/motion_transfer_v2.0.json`](examples/motion_transfer_v2.0.json).
 
-### With and without TARA
+### Measured effect
 
-![reference video, native MiniMax H3, TARA](docs/media/tara_vs_native_couple.gif)
-
-Motion Transfer TARA v1.0 LoRA (one LoRA trained with TARA, not TARA itself); same seed and LoRA, with and without the TARA node. The native output drifts from the reference's framing and timing; with TARA the performers follow the reference frame by frame (body-pose correlation 0.49 → 0.98). This clip is one of 15; across all of them (3 seeds each) TARA raised motion following from 0.45 to 0.80 on close-ups and from 0.83 to 0.97 on wider shots — see [research/README.md §4.7](research/README.md). [MP4](docs/media/tara_vs_native_couple.mp4)
+With the Motion Transfer TARA v1.0 LoRA, over 15 clips with 3 seeds each and the same settings with and without the node, TARA raised motion following from 0.45 to 0.80 on close-ups and from 0.83 to 0.97 on wider shots. Details: [research/README.md §4.7](research/README.md). With a LoRA that already follows the guide well, such as Motion Transfer v2.0, the difference is often small.
 
 ## Nodes
 
