@@ -43,7 +43,12 @@ Full guide, architecture diagrams, side-by-side showcase videos, and model downl
 - **Qwen3-VL Swap Roles Plato's Key (22 MB single-file, auto-downloaded):** [`Alissonerdx/TE-PK-Minimax-H3/qwen3vl`](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/main/qwen3vl)
 - **TAEH3 Fast Latent Preview (auto-downloaded by `TARAH3JEPAGuider`):** [`Kijai/MiniMax-H3-TAE/vae_approx/taeh3.safetensors`](https://huggingface.co/Kijai/MiniMax-H3-TAE/blob/main/vae_approx/taeh3.safetensors) — `TARAH3JEPAGuider` natively supports **both** Kijai's 9.8 MB 2D `taeh3.safetensors` and ComfyUI's 22 MB 3D `TAEHV` format *(note: ComfyUI's built-in `TAESD` live sampler preview expects the 22 MB 3D `TAEHV` checkpoint)*.
 
-Requirements: ComfyUI with native MiniMax H3 support; the reference video in **MiniMax H3 Reference to Video**; no Add Guide/first-frame guides on the same path; reference and output must share a 24 fps temporal grid.
+Requirements: ComfyUI with native MiniMax H3 support; the reference video in **MiniMax H3 Reference to Video**; no Add Guide/first-frame guides on the same path; the reference video and the output at 24 fps.
+
+**Tips**
+- **The guide may be shorter than the output.** TARA aligns the part the guide covers; after it ends, the video continues with normal H3 attention.
+- **Several shots and MiniMax H3 Context Windows:** every window receives the whole prompt, so a window that covers only the first shot can start playing the later ones. Turn context windows off when the video fits in memory, or describe a single scene and leave the cuts to the guide video.
+- **Keep the guide and all reference pictures in the same orientation.** A sideways guide with upright pictures can give a rotated subject.
 
 ## Attention backends
 
@@ -66,6 +71,8 @@ Fallback chain for auto: Kitchen one-pass → sage fused → sage partitions →
 ## TARA without a TARA LoRA (redistribute)
 
 How it works, with illustrations: [docs/TARA_REDISTRIBUTE.md](docs/TARA_REDISTRIBUTE.md).
+
+Which attention kernel is fastest, and why sparse attention helps little with TARA: [docs/ATTENTION_KERNELS.md](docs/ATTENTION_KERNELS.md).
 
 `reference_mode = redistribute (any LoRA)` works with the base model and any LoRA that takes the video as `<Video N>`, including the TARA LoRA. The motion video keeps its native RoPE positions, so the model does not copy it the way it does under the shared clock. The temporal bias (on the aligned clock) then only **reorders** the attention that the output gives the motion video in time; the **total** share of that attention stays the native one (the motion keys' unbiased logsumexp). The output therefore looks at the right moment of the reference without leaning on it more than native H3. `reference_mass` scales that share (1 = native; lower follows the prompt more but invents more). It runs on a one-pass Sage Triton kernel that keeps a separate unbiased normalizer for the motion video (a full render is about 15 % faster than on the partition backends and about 15 % slower than `bias only` on the Kitchen one-pass); it combines with token drop (`reference_token_drop` or the Reference Token Drop node), which brings a render to about 30 s at 50 % drop. Add Guide keyframes are kept.
 

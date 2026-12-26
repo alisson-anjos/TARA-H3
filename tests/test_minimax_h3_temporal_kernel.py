@@ -53,6 +53,22 @@ def test_cpu_and_missing_binary_keep_compatibility_path(monkeypatch):
  assert bridge.api_for(q) is None
 
 
+@pytest.mark.parametrize('old,online,expected',[('binary',True,'new'),('source',True,'new'),('binary',False,'installed'),(None,True,'installed')])
+def test_older_installed_kernel_is_replaced_only_when_known_and_available(monkeypatch,tmp_path,old,online,expected):
+ api,_=fake_api(monkeypatch);api.__file__=str(tmp_path/'temporal_attention.py')
+ folder=tmp_path/'backends/cuda/native_temporal';folder.mkdir(parents=True)
+ binary=folder/('libck_temporal_sm120'+('.dll' if sys.platform=='win32' else '.so'));binary.write_bytes(b'lib')
+ source=folder/'sol_attn_exact_temporal.cu';source.write_bytes(b'src')
+ monkeypatch.setattr(torch.cuda,'get_device_capability',lambda d=None:(12,0))
+ known=[bridge.bootstrap.digest(binary if old=='binary' else source)] if old else []
+ monkeypatch.setitem(bridge.bootstrap.MANIFEST,'superseded',known)
+ new=ModuleType('new');calls=[]
+ monkeypatch.setattr(bridge.bootstrap,'ensure',lambda d:calls.append(d) or (new if online else None))
+ q=SimpleNamespace(device=torch.device('cuda'))
+ assert bridge.api_for(q) is (new if expected=='new' else api)
+ bridge.api_for(q);assert len(calls)==(1 if old else 0)
+
+
 def test_prepare_model_runs_before_sampling_when_cuda_is_selected(monkeypatch):
  calls=[]
  monkeypatch.setattr(bridge,'api_for',lambda q:calls.append(q.device) or 'ready')

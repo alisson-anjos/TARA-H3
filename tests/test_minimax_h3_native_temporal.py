@@ -34,9 +34,41 @@ def test_layout_matches_actual_training_coordinates():
 def test_wrong_video_index_and_temporal_mismatch_rejected():
  l,r=example()
  with pytest.raises(ValueError,match='Video 2'):node.temporal_layout(l,r,None,2)
- l,r=example(6)
+ l,r=example(8)
  with pytest.raises(ValueError,match='identical temporal'):node.temporal_layout(l,r,None)
  with pytest.raises(ValueError,match='Add Guide'):node.temporal_layout(l,r,[{}])
+
+def test_shorter_guide_aligns_only_the_part_it_covers():
+ l,r=example(5);aligned,src,tgt=node.temporal_layout(l,r,None)
+ full=next(s for s in l.segments if s[2]=='video');rows=(full[1]-full[0])//7
+ assert int(tgt.sum())==5*rows and tgt[full[0]:full[0]+5*rows].all()
+ torch.testing.assert_close(torch.unique_consecutive(aligned.position_ids[src,0]),torch.unique_consecutive(aligned.position_ids[tgt,0]))
+ plan=node.fast.make_plan(aligned.position_ids,src,tgt,2.,.2,.25,10.)
+ assert plan.frames==5 and plan.target_stop==full[0]+5*rows
+
+def test_shorter_guide_follows_the_context_window():
+ from types import SimpleNamespace as N
+ latent=torch.arange(30.).view(1,1,30,1,1).expand(1,24,30,2,2)
+ payload=dict(refs=[dict(kind='image',latent=torch.zeros(1)),dict(kind='video',latent_t=30,latent_h=2,latent_w=2,ref_audio_t=0,latent=latent)],layout='old')
+ win=lambda a,b:N(index_list=list(range(a,b)),total_frames=72)
+ cut,ok=node.short_guide_payload(payload,win(25,62),37)
+ assert ok and cut['refs'][1]['latent_t']==5 and cut['refs'][1]['latent'][0,0,:,0,0].tolist()==[25,26,27,28,29]
+ assert 'layout' not in cut and cut['cond_video_latents'][1] is cut['refs'][1]['latent'] and payload['refs'][1]['latent_t']==30
+ assert node.short_guide_payload(payload,win(35,72),37)==(payload,False)
+ payload['refs'][1].update(latent_t=72)
+ assert node.short_guide_payload(payload,win(25,62),37)[0] is payload
+
+def test_guide_already_cut_by_comfyui_is_never_cut_again():
+ from types import SimpleNamespace as N
+ full=torch.arange(72.).view(1,1,72,1,1).expand(1,24,72,2,2)
+ for a,b in ((0,37),(25,62),(35,72)):
+  # what BaseModel._window_payload returns: the guide cut to the window, without 'layout'
+  payload=dict(refs=[dict(kind='video',latent_t=b-a,latent_h=2,latent_w=2,ref_audio_t=0,latent=full[:,:,a:b])])
+  assert node.short_guide_payload(payload,N(index_list=list(range(a,b)),total_frames=72),37)==(payload,True)
+ # a guide that is only as long as one window is still uncut and must be cut
+ payload=dict(layout='full',refs=[dict(kind='video',latent_t=37,latent_h=2,latent_w=2,ref_audio_t=0,latent=full[:,:,:37])])
+ cut,ok=node.short_guide_payload(payload,N(index_list=list(range(25,62)),total_frames=72),37)
+ assert ok and cut['refs'][0]['latent'][0,0,:,0,0].tolist()==list(range(25,37))
 
 def context():
  l,r=example();a,s,t=node.temporal_layout(l,r,None)

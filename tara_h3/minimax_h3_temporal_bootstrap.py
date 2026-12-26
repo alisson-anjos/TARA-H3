@@ -49,6 +49,17 @@ def binary_for_device(device):
     return select_binary(platform.system(),platform.machine(),torch.cuda.get_device_capability(device))
 
 
+def installed_binary(api, device):
+    """The temporal library next to an installed Comfy Kitchen module, or None."""
+    import torch
+    source=getattr(api,'__file__',None)
+    if not source:return None
+    major,minor=torch.cuda.get_device_capability(device)
+    suffix='.dll' if platform.system()=='Windows' else '.so'
+    path=Path(source).parent/'backends/cuda/native_temporal'/f'libck_temporal_sm{major}{minor}{suffix}'
+    return path if path.is_file() else None
+
+
 def cache_base():
     explicit=os.environ.get('TARA_H3_TEMPORAL_CACHE_DIR')
     if explicit:return Path(explicit).expanduser()

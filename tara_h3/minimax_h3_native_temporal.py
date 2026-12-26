@@ -3,6 +3,7 @@
 Per-model wrappers only: no global ComfyUI monkey patches or extra weights.
 """
 import copy
+import importlib.util
 import inspect
 import math
 import time
@@ -28,6 +29,10 @@ except ImportError:
     import minimax_h3_token_drop as token_drop
     import minimax_h3_temporal_augmented as augmented
 try:
+    from . import minimax_h3_temporal_probe as probe
+except ImportError:
+    import minimax_h3_temporal_probe as probe
+try:
     from . import minimax_h3_temporal_triton as fused
 except ImportError:
     try:
@@ -40,9 +45,70 @@ SOL_BACKEND = 'sol-attn frame bias (experimental)'
 BACKENDS = ['flash partitions (no compile)', 'flex (original)', 'comfy kitchen (experimental)', 'sage partitions', 'sage fused (triton)', 'auto (fastest)', 'flash augmented (one pass)']
 AUGMENTED = BACKENDS[6]
 AUTO = BACKENDS[5]
+SPARSE_MODES = ['auto', 'use connected', 'off (dense)']
 STRENGTH_SCALES = ['fixed', 'auto (reference resolution)']
 # TARA v1.0 was trained at 672x384: a 21x12 grid of 32 px tokens per reference latent frame.
 TRAIN_MOTION_ROWS = 252
+
+
+# Kernel measurements per setup, taken once with the real Q/K/V (see pick_kernel).
+KERNEL_CHOICES = {}
+# A kernel later in the list must be clearly faster to replace an earlier one, so timing noise does not change the
+# kernel (and the exact pixels) between runs, and sparse, which skips part of the attention, must earn its place.
+KERNEL_MARGIN = 0.95
+# Sparse skips part of the attention, so it must be much faster than the best complete kernel.
+SPARSE_MARGIN = 0.80
+KITCHEN_FULL = 'kitchen full'
+
+
+def pick_kernel(key, candidates, sync=lambda: None, clock=time.perf_counter, memory=None):
+    """Time every candidate once and remember the report for `key`: (chosen name, rows for the node panel).
+
+    candidates: ordered (name, run, reason); `reason` says why a kernel cannot run here (run is then ignored).
+    memory(run): optional, returns the extra bytes that one call allocates.
+    """
+    if key in KERNEL_CHOICES:
+        return KERNEL_CHOICES[key]
+    rows, best = [], None
+    for name, run, reason in candidates:
+        row = dict(name=name, ms=None, extra_mb=None, note=reason or '', used=False)
+        rows.append(row)
+        if reason:
+            continue
+        try:
+            extra = memory(run) if memory else run()  # also compiles and warms up
+            sync()
+            started = clock()
+            run()
+            sync()
+            row['ms'] = (clock()-started)*1000
+            if memory and extra > 0:  # 0: ComfyUI's dynamic VRAM bypasses the PyTorch counters
+                row['extra_mb'] = extra/2**20
+        except Exception as exc:
+            # Not available here (GPU, driver, package or memory): never pick it.
+            if not _is_kernel_error(exc):
+                raise
+            row['note'] = f'failed: {str(exc).splitlines()[0][:120] if str(exc) else type(exc).__name__}'
+            continue
+        if best is None or row['ms'] < best['ms']*(SPARSE_MARGIN if name in ('spark-attn', 'sol-attn') else KERNEL_MARGIN):
+            best = row
+    if best is None:
+        raise RuntimeError('No TARA attention kernel works on this GPU. Try attention_backend = flex (original).')
+    best['used'] = True
+    KERNEL_CHOICES[key] = (best['name'], rows)
+    print('[TARA-H3] auto kernel: ' + ', '.join(
+        f"{x['name']} {x['ms']:.1f} ms" if x['ms'] is not None else f"{x['name']} ({x['note']})" for x in rows)
+        + f" per block -> {best['name']}", flush=True)
+    return KERNEL_CHOICES[key]
+
+
+def extra_memory(device):
+    def measure(run):
+        base = torch.cuda.memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        run()
+        return torch.cuda.max_memory_allocated(device)-base
+    return measure
 
 
 def effective_strength(strength, rows_per_frame, mode=STRENGTH_SCALES[0]):
@@ -171,6 +237,48 @@ def resolve_native_layout(conds, payload, layout_cache=None):
     return rebuilt
 
 
+def short_guide_payload(payload, window, target_frames, video_index=1):
+    """Cut a guide shorter than the whole output to the context window, on the same timeline.
+
+    ComfyUI only cuts guides as long as the output, so every window would get the whole short guide from its start.
+    Returns (payload, True) when the window has guide frames, (payload, False) when the guide ended before it.
+    """
+    refs = payload.get('refs') or []
+    position = videos = 0
+    for position, ref in enumerate(refs):
+        if ref['kind'] in ('video', 'video_audio'):
+            videos += 1
+            if videos == video_index:
+                break
+    else:
+        return payload, True
+    indices = [int(i) for i in window.index_list]
+    total, length = int(window.total_frames), ref['latent_t']
+    if len(indices) != target_frames or 'latent' not in ref or length >= total or ref['latent'].shape[2] != length:
+        return payload, True
+    # ComfyUI cuts a guide as long as the output to exactly this window and drops the layout of the full video.
+    # Cutting it again would show later windows the wrong part of the guide.
+    if length == len(indices) and 'layout' not in payload:
+        return payload, True
+    inside = [i for i in indices if i < length]
+    if not inside:
+        return payload, False
+    latent = ref['latent'][:, :, inside[0]:inside[-1]+1]
+    cut = dict(ref, latent=latent, latent_t=latent.shape[2])
+    if ref.get('ref_audio_t') and ref.get('audio_latent') is not None:
+        starts = _latent_pixel_starts(length)
+        scale = ref['ref_audio_t']/starts[-1]
+        audio = ref['audio_latent'][..., round(starts[inside[0]]*scale):round(starts[inside[-1]+1]*scale)]
+        cut.update(audio_latent=audio if audio.shape[-1] else None, ref_audio_t=audio.shape[-1])
+    refs = [cut if i == position else x for i, x in enumerate(refs)]
+    keyframes = payload.get('keyframes') or []
+    result = {k: v for k, v in payload.items() if k != 'layout'}
+    result.update(refs=refs,
+                  cond_video_latents=[x['latent'] for x in keyframes if x.get('latent') is not None]+[x['latent'] for x in refs if 'latent' in x],
+                  cond_audio_latents=[x['audio_latent'] for x in keyframes if x.get('audio_latent') is not None]+[x['audio_latent'] for x in refs if x.get('audio_latent') is not None])
+    return result, True
+
+
 def temporal_layout(native, refs, keyframes, video_index=1, allow_keyframes=False):
     if keyframes and not allow_keyframes:
         raise ValueError('Native temporal mode cannot be combined with Add Guide, first-frame guides or history. Remove those guides.')
@@ -187,20 +295,30 @@ def temporal_layout(native, refs, keyframes, video_index=1, allow_keyframes=Fals
     result.position_ids[source, 0] += native.position_ids[ta, 0] - native.position_ids[start, 0]
     st = torch.unique_consecutive(result.position_ids[source, 0])
     tt = torch.unique_consecutive(result.position_ids[target, 0])
+    if 0 < st.numel() < tt.numel() and torch.allclose(st, tt[:st.numel()], atol=1e-9, rtol=0):
+        # A guide shorter than the output: align the part it covers, the remaining output frames stay native H3.
+        rows = int(target.sum())//tt.numel()
+        target[ta+st.numel()*rows:tb] = False
+        tt = tt[:st.numel()]
     if st.shape != tt.shape or not torch.allclose(st, tt, atol=1e-9, rtol=0):
         raise ValueError('Native temporal guide and output must have identical temporal grids. Use the same frame window, 24 fps and the same H3 frame count for both (17n+5, e.g. 107, 124 or 141). No automatic motion stretching is applied.')
     return result, source, target
+
+
+def preserve_plan(plan):
+    return bool(getattr(plan, 'preserve_mass', False))
 
 
 def _is_kernel_error(exc):
     return isinstance(exc, (ImportError, RuntimeError, OSError)) or type(exc).__module__.startswith('triton')
 
 
-def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_first=False, sparse_patch=None, dense_backend=None, reference_biases=None, blocks=(0, 10**6), failed=None):
+def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_first=False, sparse_patch=None, dense_backend=None, reference_biases=None, blocks=(0, 10**6), failed=None, auto_sparse=False, auto_dense=False, report=None, live=None):
     first=[log_first]
     failed = set() if failed is None else failed
-    def partitions(q, k, v, biases=None):
-        if backend in (BACKENDS[4], AUTO) and fused is not None and 'fused' not in failed and not biases:
+    def partitions(q, k, v, biases=None, kind=None):
+        kind = kind or backend
+        if kind in (BACKENDS[4], AUTO) and fused is not None and 'fused' not in failed and not biases:
             try:
                 return fused.attention(q,k,v,plan,ctx.strength,ctx.window,ctx.falloff,ctx.cap)
             except Exception as exc:
@@ -209,7 +327,7 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
                 failed.add('fused')
                 print(f'[TARA-H3] sage fused failed ({exc}); falling back to sage partitions.',flush=True)
         extra = {'reference_biases': biases} if biases else {}
-        if backend in (BACKENDS[3], BACKENDS[4], AUTO) and 'sage' not in failed:
+        if kind in (BACKENDS[3], BACKENDS[4], AUTO) and 'sage' not in failed:
             try:
                 return fast.attention(q,k,v,plan,flash=fast.sage_with_lse,**extra)
             except Exception as exc:
@@ -263,6 +381,49 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
             if reason is not None:
                 sparse_patch.log_once(('temporal_dense', n, reason), f'temporal dense fallback: {reason}')
                 chosen = dense_backend
+            else:
+                def sparse_attention():
+                    _, sink_q = sparse_patch.sinks(options, n)
+                    return sol.attention(q,k,v,plan,ctx,tau=sparse_patch.tau,
+                                         token_aug=0 if is_spark else sparse_patch.extra_tokens,sink_q=sink_q,
+                                         spark_attn=is_spark,topk_ratio=float(sparse_patch.topk_ratio) if is_spark else 0.0,
+                                         preserve_mass=preserve_mass,mass_log=mass_log)
+        def kitchen_full():
+            # Every key exact: same precision as sage fused, without Triton or SageAttention.
+            if preserve_plan(plan):
+                full = sol.native_kernel.run('spark',q,k,v,plan,ctx,token_aug=0,preserve_mass=True,
+                                             mass_log=float(getattr(plan,'mass_log',0.0)),_exact_all_keys=True)
+            else:
+                full = sol.native_kernel.run('dense',q,k,v,plan,ctx)
+            if full is None:
+                raise RuntimeError('needs the Comfy Kitchen temporal kernel')
+            return full
+        measured = (auto_sparse and backend == SOL_BACKEND) or (auto_dense and chosen == BACKENDS[4])
+        if measured and dense_backend == BACKENDS[4] and not reference_biases:
+            chain = {'sage fused': BACKENDS[4], 'sage partitions': BACKENDS[3], 'flash partitions': BACKENDS[0]}
+            candidates = [
+                ('sage fused', lambda: fused.attention(q,k,v,plan,ctx.strength,ctx.window,ctx.falloff,ctx.cap),
+                 'not available: needs triton and sageattention' if fused is None else 'failed earlier' if 'fused' in failed else None),
+                ('sage partitions', lambda: fast.attention(q,k,v,plan,flash=fast.sage_with_lse),
+                 'not available: needs sageattention' if importlib.util.find_spec('sageattention') is None else 'failed earlier' if 'sage' in failed else None),
+                (KITCHEN_FULL, kitchen_full, 'not available: needs head dimension 128' if q.shape[-1] != 128 else
+                 'failed earlier' if 'kitchen_full' in failed else None),
+                ('flash partitions', lambda: fast.attention(q,k,v,plan), 'failed earlier' if 'flash' in failed else None)]
+            sparse_key = None
+            if backend == SOL_BACKEND:
+                candidates.append((sparse_name, sparse_attention if reason is None else None, reason and f'not used: {reason}'))
+                sparse_key = (sparse_name, float(sparse_patch.topk_ratio), float(sparse_patch.tau), reason is None)
+            # Rows are bucketed so a slightly longer prompt keeps the same choice.
+            key = (str(q.device), n//2048, q.shape[1], preserve_plan(plan), sparse_key)
+            sync = (lambda: torch.cuda.synchronize(q.device)) if q.is_cuda else (lambda: None)
+            try:
+                name, rows = pick_kernel(key, candidates, sync, memory=extra_memory(q.device) if q.is_cuda else None)
+                chosen = KITCHEN_FULL if name == KITCHEN_FULL else chain.get(name, SOL_BACKEND)
+                if first[0] and report:
+                    report(dict(phase='kernels', kernels=rows, rows=n))
+            except RuntimeError as exc:
+                if 'No TARA attention kernel' not in str(exc): raise
+                chosen = BACKENDS[4]  # the fallback chain still has PyTorch efficient attention (older GPUs)
         timing=first[0]
         if timing:
             if reason is not None:
@@ -280,6 +441,14 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
             print(f'[TARA-H3] first attention starting: backend={display_backend}, Q={tuple(q.shape)}, dtype={q.dtype}',flush=True)
             if q.is_cuda: torch.cuda.synchronize(q.device)
             started=time.perf_counter()
+        if live is not None and block in probe.BLOCKS and getattr(plan, 'frame_times', None):
+            try:
+                live.add(q,k,plan,ctx.strength,ctx.window,ctx.falloff,ctx.cap,
+                         float(getattr(plan,'mass_log',0.0)) if preserve_plan(plan) else 0.0)
+            except Exception as exc:  # the view must never stop a generation
+                failed.add('live')
+                live.parts.clear()
+                print(f'[TARA-H3] live view skipped: {exc}',flush=True)
         if plan is not None:
             try:
                 plan._current_block = block
@@ -320,11 +489,17 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
                     passes = 1 if sol.native_kernel.api_for(q) is not None else (plan.frames+1 if ctx.strength and ctx.cap else 1)
                     print(f'[TARA-H3] sol-attn ACTIVE: tau={sparse_patch.tau}{mode_tag}, exact conditioning keys, {passes} attention pipeline pass(es).',flush=True)
                 plan._sol_active_logged = True
-            _, sink_q = sparse_patch.sinks(options, n)
-            out = sol.attention(q,k,v,plan,ctx,tau=sparse_patch.tau,
-                                token_aug=0 if is_spark else sparse_patch.extra_tokens,sink_q=sink_q,
-                                spark_attn=is_spark,topk_ratio=float(sparse_patch.topk_ratio) if is_spark else 0.0,
-                                preserve_mass=preserve_mass,mass_log=mass_log)
+            out = sparse_attention()
+        elif chosen == KITCHEN_FULL:
+            try:
+                out = kitchen_full()
+            except Exception as exc:
+                if not _is_kernel_error(exc):
+                    raise
+                failed.add('kitchen_full')
+                KERNEL_CHOICES.pop(key, None)
+                print(f'[TARA-H3] kitchen full failed ({exc}); using sage fused.',flush=True)
+                out = partitions(q,k,v,kind=BACKENDS[4])
         elif chosen == BACKENDS[2]:
             out = kitchen.attention(q,k,v,plan,ctx)
         elif chosen == AUTO:
@@ -337,9 +512,9 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
                 if out is None:
                     failed.add('kitchen')
             if out is None:
-                out = partitions(q,k,v)
+                out = partitions(q,k,v,kind=chosen)
         elif chosen in (BACKENDS[0], BACKENDS[3], BACKENDS[4]):
-            out = partitions(q,k,v)
+            out = partitions(q,k,v,kind=chosen)
         else:
             out = core.attention(q,k,v,ctx)
         if timing:
@@ -376,7 +551,9 @@ def structure_guided(real, free, guidance):
 def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff=0.25, cap=6.0, backend=BACKENDS[0], telemetry=None,
                          structure_guidance=1.0, structure_sigma_min=0.0, bias_block_start=0, bias_block_end=10**6, bias_sigma_min=0.0,
                          strength_scale=STRENGTH_SCALES[0], token_drop_share=0.0, reference_frames=None,
-                         reference_mode=REFERENCE_MODES[0], reference_mass=1.0):
+                         reference_mode=REFERENCE_MODES[0], reference_mass=1.0,
+                         sparse_attention=SPARSE_MODES[1]):
+    if sparse_attention not in SPARSE_MODES: raise ValueError('Unknown sparse_attention mode')
     if not 0.0 <= token_drop_share < 1.0: raise ValueError('reference_token_drop must be in [0, 1)')
     if token_drop_share > 0 and reference_frames is None:
         raise ValueError('reference_token_drop needs reference_frames: connect the same frames that go into Reference to Video as <Video N>.')
@@ -433,6 +610,7 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
     cache = {}
     logged = [False]
     sg_logged = [False]
+    short_logged = [False]
     plan_cache = {}
     calls = [0]
     reference_cache = {}
@@ -440,6 +618,7 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
     free_cache = {}
     drop_cache = {}
     failed_backends = set()
+    live = probe.Probe()
     if token_drop_share > 0:
         token_drop.install_gather(net)
 
@@ -468,6 +647,18 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         to = dict(conds.get('transformer_options', {}))
         ctx_window = to.get('context_window')
         window_key = tuple(int(i) for i in ctx_window.index_list) if ctx_window is not None else None
+        if ctx_window is not None:
+            shapes = conds.get('latent_shapes')
+            frames_here = int(shapes[0][2]) if shapes is not None and len(shapes) else len(ctx_window.index_list)
+            cut, covered = short_guide_payload(payload, ctx_window, frames_here, video_index)
+            if not covered:
+                if not short_logged[0]:
+                    print(f'[TARA-H3] <Video {video_index}> ends before this context window: native H3 attention here.', flush=True)
+                    short_logged[0] = True
+                return previous(model_function, args) if previous else model_function(args['input'], args['timestep'], **conds)
+            if cut is not payload:
+                payload = cut
+                conds = dict(conds, minimax_payload=payload)
         native = resolve_native_layout(conds, payload, layout_cache)
         c_key = id(native)
         c_hit = cache.get(c_key)
@@ -498,9 +689,15 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         active_backend = (BACKENDS[2] if selected_dense == 'comfy_kitchen_int8' else
                           BACKENDS[0] if selected_dense == 'pytorch' else backend)
         dense_backend = active_backend
+        to = sparse_compat.without_owned_blocks(to, sparse_patch)
+        if sparse_patch is not None and sparse_attention == SPARSE_MODES[2]:
+            if not logged[0]:
+                print(f'[TARA-H3] sparse attention is connected but turned off here (sparse_attention={sparse_attention}); '
+                      'using the dense kernels.', flush=True)
+            # Attention that TARA does not handle must also skip the sparse wrapper.
+            sparse_patch, incoming = None, dense_override
         if sparse_patch is not None:
             active_backend = SOL_BACKEND
-        to = sparse_compat.without_owned_blocks(to, sparse_patch)
         times = layout.position_ids[:, 0].float()[None].to(device)/40.0
         ctx = core.TemporalContext(times, source[None].to(device), target[None].to(device),
                                   torch.ones_like(source[None], device=device), bias_strength, window, falloff, cap,
@@ -596,7 +793,10 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
             if not logged[0]:print('[TARA-H3 token weights] ACTIVE: prompt text-key logit gains, Flash Partitions; visual rows unchanged.',flush=True)
         if float(args['timestep'].flatten()[0]) >= bias_sigma_min:
             to['optimized_attention_override'] = attention_override(ctx,reference_biases=reference_biases, previous=incoming, backend=active_backend, plan=plan, log_first=not logged[0], sparse_patch=sparse_patch, dense_backend=dense_backend,
-                                                                    blocks=(bias_block_start, bias_block_end), failed=failed_backends)
+                                                                    blocks=(bias_block_start, bias_block_end), failed=failed_backends,
+                                                                    auto_sparse=sparse_attention == SPARSE_MODES[0],
+                                                                    auto_dense=backend == AUTO, report=telemetry,
+                                                                    live=live if telemetry and 'live' not in failed_backends else None)
         copied = dict(args, c=dict(conds, minimax_payload=dict(payload, layout=model_native if native_rope else layout), transformer_options=to))
         if not logged[0]:
             rows = int(source.sum()) // max(frames, 1)
@@ -614,6 +814,11 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
             telemetry(dict(phase='evaluating', evaluation=calls[0], backend=active_backend,
                            motion_rows=int(source.sum()), packed_rows=layout.seq_len,
                            duration_seconds=float((layout.position_ids[target, 0].max()-layout.position_ids[target, 0].min())/40.0)))
+        if telemetry and calls[0] == 1:
+            try:
+                telemetry(dict(phase='guide', thumbnails=probe.thumbnails(reference_frames) if reference_frames is not None else []))
+            except Exception as exc:
+                print(f'[TARA-H3] guide thumbnails skipped: {exc}',flush=True)
         started=time.perf_counter()
         result=previous(model_function, copied) if previous else model_function(copied['input'], copied['timestep'], **copied['c'])
         sigma=float(args['timestep'].flatten()[0])
@@ -636,6 +841,13 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
             if device.type=='cuda':torch.cuda.synchronize(device)
             print(f'[TARA-H3] model evaluation {calls[0]} finished in {time.perf_counter()-started:.2f}s (includes weights/offload and all blocks)',flush=True)
         if telemetry:
+            view = live.report(plan.frame_times) if live.parts else None
+            if view:
+                sigmas = to.get('sample_sigmas')
+                step = int((sigmas.to('cpu')-sigma).abs().argmin())+1 if sigmas is not None and len(sigmas) > 1 else None
+                index = [int(i) for i in ctx_window.index_list] if ctx_window is not None else list(range(len(view['tara'])))
+                telemetry(dict(view, phase='live', index=index, total=ctx_window.total_frames if ctx_window is not None else len(index),
+                               step=step, steps=len(sigmas)-1 if step else None))
             telemetry(dict(phase='evaluation_complete', evaluation=calls[0],
                            elapsed_seconds=time.perf_counter()-started))
         return result
@@ -675,6 +887,8 @@ class TARAH3TemporalAlignment:
                     'tooltip':'Experimental (idea from CodecOPSD, arXiv 2611.31184): leave out this share of the motion video tokens that are most predictable from the previous frame (static background), so the DiT sequence is shorter. 0 = off. Needs reference_frames. With strength > 0 the exact bias runs in one pass: sage fused with per-row times (flash augmented as fallback); strength 0 keeps the selected backend.'}),
                 'reference_mode': (REFERENCE_MODES, {'default': REFERENCE_MODES[2], 'tooltip': 'redistribute (any LoRA, default): the motion video keeps its native RoPE positions, so the base model and any LoRA read it as an ordinary reference; the temporal bias on the aligned clock only redistributes the attention the output gives the motion video in time, its total share stays the native one (no extra copying). content (TARA LoRA): the motion video moves onto the output clock (shared RoPE time) plus the temporal bias; only for a LoRA trained with TARA. bias only (any LoRA): like redistribute without keeping the share; slightly faster, but the base model copies the video more. All three modes work with reference_token_drop.'}),
                 'reference_mass': ('FLOAT', {'default': 1.0, 'min': 0.05, 'max': 4.0, 'step': 0.05, 'tooltip': 'redistribute only: share of attention the output gives the motion video, relative to native H3 (1 = native). Lower = follows the prompt/LoRA more and copies the video less; the timing still comes from the bias.'}),
+                'sparse_attention': (SPARSE_MODES, {'default': SPARSE_MODES[0], 'advanced': True,
+                    'tooltip': 'What to do with a connected Model Sparse Attention node. Sparse attention skips part of the attention: with TARA it is only a little faster, only on larger videos, and it changes the result. auto: use it only when it is at least 20% faster than full attention on this GPU (measured once, see the panel). use connected: always use it. off (dense): never use it. No effect when no sparse node is connected. Numbers: docs/ATTENTION_KERNELS.md'}),
                 'reference_frames': ('IMAGE', {'tooltip':'The frames of the motion video, the same ones connected to Reference to Video as <Video N>. Only needed for reference_token_drop.'})}}
     RETURN_TYPES = ('MODEL',)
     FUNCTION = 'apply'
@@ -686,7 +900,8 @@ class TARAH3TemporalAlignment:
 
     def apply(self, model, motion_video_index=1, strength=2.0, window_seconds=0.2, falloff_seconds=0.25, max_penalty=6.0, attention_backend=AUTO, unique_id=None,
               structure_guidance=1.0, structure_sigma_min=0.0, strength_scale=STRENGTH_SCALES[0], bias_preset='full', bias_block_start=0, bias_block_end=99, bias_sigma_min=0.0,
-              reference_token_drop=0.0, reference_frames=None, reference_mode=REFERENCE_MODES[2], reference_mass=1.0):
+              reference_token_drop=0.0, reference_frames=None, reference_mode=REFERENCE_MODES[2], reference_mass=1.0,
+              sparse_attention=SPARSE_MODES[0]):
         if BIAS_PRESETS.get(bias_preset) is not None:
             bias_block_start, bias_block_end, bias_sigma_min = BIAS_PRESETS[bias_preset]
         def report(data):
@@ -701,7 +916,8 @@ class TARAH3TemporalAlignment:
                                      structure_guidance=structure_guidance, structure_sigma_min=structure_sigma_min,
                                      bias_block_start=bias_block_start, bias_block_end=bias_block_end, bias_sigma_min=bias_sigma_min,
                                      strength_scale=strength_scale, token_drop_share=reference_token_drop,
-                                     reference_frames=reference_frames, reference_mode=reference_mode, reference_mass=reference_mass),)
+                                     reference_frames=reference_frames, reference_mode=reference_mode, reference_mass=reference_mass,
+                                     sparse_attention=sparse_attention),)
 
 NODE_CLASS_MAPPINGS = {'TARAH3TemporalAlignment': TARAH3TemporalAlignment}
 NODE_DISPLAY_NAME_MAPPINGS = {'TARAH3TemporalAlignment': 'TARA-H3 Temporal Alignment'}

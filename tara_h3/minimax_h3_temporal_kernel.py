@@ -16,7 +16,33 @@ def api_for(q):
         return bootstrap.ensure(q.device)
     if getattr(api, 'VERSION', None) != 'h3_native_temporal_kernel_v1':
         raise RuntimeError('Unsupported Comfy Kitchen temporal extension version; update the temporal overlay.')
-    return api if api.is_available(q.device) else bootstrap.ensure(q.device)
+    if not api.is_available(q.device):
+        return bootstrap.ensure(q.device)
+    return newer_release(api, q.device)
+
+
+_INSTALLED = {}
+
+
+def newer_release(api, device):
+    """Use the pinned kernel instead of an older official one installed in Comfy Kitchen.
+
+    Only versions listed as superseded are replaced, so a kernel you changed yourself is kept. If the download is
+    not possible, the installed kernel still works.
+    """
+    key = (str(device), id(api))
+    if key not in _INSTALLED:
+        chosen = api
+        path = bootstrap.installed_binary(api, device)
+        # The source next to the binary identifies older versions that were compiled on this machine.
+        files = [] if path is None else [path, path.with_name('sol_attn_exact_temporal.cu')]
+        if any(x.is_file() and bootstrap.digest(x) in bootstrap.MANIFEST.get('superseded', ()) for x in files):
+            newer = bootstrap.ensure(device)
+            if newer is not None:
+                chosen = newer
+                print('[TARA-H3] The installed temporal kernel is an older release; using the newer verified one.', flush=True)
+        _INSTALLED[key] = chosen
+    return _INSTALLED[key]
 
 
 def policy_for(api, plan, ctx):
