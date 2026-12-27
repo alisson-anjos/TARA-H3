@@ -41,7 +41,7 @@ Why the gain is small: TARA always computes the reference tokens in full, and wi
 
 ## Temporal pruning for long clips (spark-attn)
 
-> **Experimental.** The end-to-end numbers come from a few clips on one RTX 5090. Three of them are 10 s long: one calm scene and two with fast motion, one seed each. The kernel that TARA downloads automatically includes pruning since v0.8.6.
+> **Experimental.** The end-to-end numbers come from a few clips on one RTX 5090. Three of them are 10 s long: one calm scene and two with fast motion. The kernel that TARA downloads automatically includes pruning since v0.8.6.
 
 With standard `spark-attn`, the target tokens are grouped globally across the whole video (`sol_key_order`), so every 64-query tile mixes queries from many different timestamps. Because of that, almost every motion-reference frame `<Video 1>` can still be relevant to at least one query in the tile, forcing the exact loop to walk through nearly all `<Video 1>` blocks on every query tile.
 
@@ -81,7 +81,7 @@ Real end-to-end ComfyUI runs (`sparse_attention = use connected`, `keep_percent 
 | Video | `6eba2cd` (prod) | `temporal_pruning` | Speedup | Visual / Pixel check |
 |---|---:|---:|---:|---|
 | 10 s (243 f, 1472 × 832) | 32.72 s/it | **22.39 s/it** | **1.46×** | No visible loss in the frames we compared, one calm scene (`MAE=12.31`, `PSNR=21.76 dB`) |
-| Fast drift, moving camera, 10 s (243 f, 832 × 1472) | 33.5 s/it | **23 s/it** | **~1.45×** | Motion, plate, badge and smoke match; the pruned video has a small sticker and text on the car windows that the other one does not |
+| Fast drift, moving camera, 10 s (243 f, 832 × 1472) | 33.5 s/it | **23 s/it** | **~1.45×** | Motion, plate, badge and smoke match; the pruned video has a small sticker and text on the car windows that the other one does not. With a second seed they did not appear, but the pruned car kept the rear wing of the source car and the image was softer |
 | Fast shuffle dance, 10 s (243 f, 832 × 1472) | 34 s/it | **23 s/it** | **~1.5×** | Feet, hands and face match in consecutive frames; slightly softer image |
 | 5 s (124 f, 1472 × 832) | 10.97 s/it | 8.89–8.91 s/it\* | **~1.23×\*** | Not compared in motion (`MAE=6.17`, `PSNR=26.93 dB`) |
 | Dance (39 f, 1536 × 864) | 2.64 s/it | 2.65 s/it | 1.00× | **Bit-exact auto-skip** (`MAE=0.00/255`, `max_diff=0.0`) |
