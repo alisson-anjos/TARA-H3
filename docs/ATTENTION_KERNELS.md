@@ -91,7 +91,7 @@ Real end-to-end ComfyUI runs (`sparse_attention = use connected`, `keep_percent 
 - Use **`keep_percent >= 20 %`** for clean quality; very aggressive `keep_percent` (e.g. 5 %) introduces sparse-routing artifacts in both baseline and pruned spark-attn.
 - Pixel differences on pruned runs (`PSNR ~22–27 dB`) mean that the result is a different video, not the same pixels. In the 10 s scene, 1:1 crops at three moments showed similar detail on faces, hair and clothing. That is not a general quality guarantee.
 - With pruning active against an exact FP32 dense reference on localized-patch inputs: `cos = 0.999940` overall and `0.999700` on patches.
-- Tested on **RTX 5090 (Linux SM120)** only. It requires the updated `comfy-kitchen` temporal kernel (`feat/h3-temporal-pruning`); without it, TARA runs standard `spark-attn` and says so in the console.
+- Available in **TARA 0.8.6+** via the pinned `comfy-kitchen` temporal kernel (`temporal-native-8e98183`, Linux sm80–sm120 and Windows sm86/89/120; runtime-tested on **RTX 5090 Linux SM120**, other architectures passed CI ABI checks); without a pruning-capable kernel, TARA runs standard `spark-attn` and says so in the console.
 
 **Quality cost.** Average error against an exact 64-bit calculation at 288 × 512, `reference_mass` 1.0 (lower is better):
 
