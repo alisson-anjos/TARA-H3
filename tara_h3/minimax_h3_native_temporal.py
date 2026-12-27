@@ -37,12 +37,9 @@ try:
 except ImportError:
     import minimax_h3_temporal_probe as probe
 try:
-    from .minimax_h3_temporal_pruned import PRUNING_MODES
+    from .minimax_h3_temporal_pruned import PRUNING_MODES, log_skipped
 except ImportError:
-    try:
-        from minimax_h3_temporal_pruned import PRUNING_MODES
-    except ImportError:
-        PRUNING_MODES = ['off']
+    from minimax_h3_temporal_pruned import PRUNING_MODES, log_skipped
 try:
     from . import minimax_h3_temporal_triton as fused
 except ImportError:
@@ -385,6 +382,9 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
             raise ValueError('Native temporal attention does not support another attention mask override.')
         if not (ctx.strength and ctx.cap) and not reference_biases:
             # No temporal bias (clock alignment only): the selected attention backend runs unchanged.
+            if first[0] and temporal_pruning != PRUNING_MODES[0]:
+                log_skipped('strength or max_penalty is 0')
+                first[0] = False
             if previous:
                 return previous(original, q, k, v, heads, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
             return original(q, k, v, heads, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
@@ -471,6 +471,11 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
                 display_backend='auto: sage fused (no Kitchen one-pass binary for this GPU)'
             elif chosen==AUGMENTED and getattr(plan, 'prefer_fused', False) and fused is not None:
                 display_backend='sage fused, per-row times (token drop)'
+            if temporal_pruning != PRUNING_MODES[0]:  # spark-attn itself reports what it does
+                if reference_biases:
+                    log_skipped('prompt or reference weights are active')
+                elif chosen != SOL_BACKEND or not sparse_compat.is_spark(sparse_patch):
+                    log_skipped(f'it needs spark-attn, and this attention uses {display_backend}')
             print(f'[TARA-H3] first attention starting: backend={display_backend}, Q={tuple(q.shape)}, dtype={q.dtype}',flush=True)
             if q.is_cuda: torch.cuda.synchronize(q.device)
             started=time.perf_counter()
@@ -958,7 +963,7 @@ class TARAH3TemporalAlignment:
                     'tooltip': 'What to do with a connected Model Sparse Attention node. Sparse attention skips part of the attention: with TARA it is only a little faster, only on larger videos, and it changes the result. auto: use it only when it is at least 20% faster than full attention on this GPU (measured once, see the panel). use connected: always use it. off (dense): never use it. No effect when no sparse node is connected. One sparse node is enough: with several, the last one is used and the others are ignored. Numbers: docs/ATTENTION_KERNELS.md'}),
                 'reference_frames': ('IMAGE', {'tooltip':'The frames of the motion video, the same ones connected to Reference to Video as <Video N>. Only needed for reference_token_drop.'}),
                 'temporal_pruning': (PRUNING_MODES, {'default': PRUNING_MODES[0], 'advanced': True,
-                    'tooltip': 'Experimental SM120 Spark-Attn speedup for long clips (>= 24 latent frames): folds far-field <Video 1> frames through summary keys using local chunked key grouping. off (default): unchanged standard kernel. auto (balanced 4096): ~1.46x faster end-to-end on 10s (keep=20%) with matching visual sharpness. fast (2048): slightly faster on long clips. Automatically skips short clips. Details: docs/ATTENTION_KERNELS.md'})}}
+                    'tooltip': 'Experimental speedup for long clips (24 latent frames or more) with spark-attn: distant moments of the motion video are read through summaries. It changes the result, and fast motion is not tested yet. off (default): standard kernel. auto (balanced 4096): 1.46x faster in one 10 s test on an RTX 5090. fast (2048): slightly faster. When it cannot run, the console says why. Details: docs/ATTENTION_KERNELS.md'})}}
     RETURN_TYPES = ('MODEL',)
     FUNCTION = 'apply'
     CATEGORY = 'TARA-H3'

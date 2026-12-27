@@ -6,12 +6,12 @@ active temporal bias (strength > 0, cap > 0), pure-far <Video 1> blocks are
 folded through their summary keys instead of running full exact QK/PV tiles.
 
 Primary path: passes temporal_pruning_chunk to comfy_kitchen.temporal_attention.sol_attn
-when the loaded extension supports it (see comfy-kitchen feat/h3-temporal-pruning).
+when the loaded binary reports pruning support (see comfy-kitchen feat/h3-temporal-pruning).
 
 Fallback path: if a local sidecar binary exists at
 tara_h3/native_pruned/libck_temporal_pruned_sm{major}{minor}.so (ignored by git),
-uses it directly with zero-copy aligned views. Otherwise returns None silently so
-callers fall through to the standard Kitchen ONE-PASS Spark kernel.
+uses it directly with zero-copy aligned views. Otherwise returns None, and the caller
+logs the reason once and runs the standard Kitchen ONE-PASS Spark kernel.
 """
 import ctypes as C
 from pathlib import Path
@@ -36,6 +36,22 @@ _GROUP_API = None
 def chunk_for(mode):
     """Return the temporal chunk size in tokens for `mode`, or 0 when disabled."""
     return int(MODE_CHUNKS.get(mode, 0))
+
+
+def skip_reason(plan, ctx, rows, key_order_from, chunk_tokens):
+    """Why this clip cannot be pruned, or None when it can."""
+    frames = getattr(plan, 'frames', 0)
+    if frames < MIN_FRAMES:
+        return f'the clip is short ({frames} latent frames, needs {MIN_FRAMES})'
+    if float(ctx.strength) <= 0.0 or float(ctx.cap) <= 0.0:
+        return 'strength or max_penalty is 0'
+    if key_order_from is None or rows - int(key_order_from) <= chunk_tokens * 4:
+        return f'the video has too few tokens (needs more than {chunk_tokens * 4})'
+    return None
+
+
+def log_skipped(reason):
+    print(f'[TARA-H3] temporal pruning NOT used: {reason}. The standard kernel runs instead.', flush=True)
 
 
 def _get_group_api():
@@ -177,12 +193,8 @@ def run_spark(q, k, v, plan, ctx, *, tau=1.3, sink_q=(0, 0), topk_ratio=0.0,
         return None
     if q.device.type != 'cuda' or key_order_from is None:
         return None
-    if getattr(plan, 'frames', 0) < MIN_FRAMES:
-        return None
-    if float(ctx.strength) <= 0.0 or float(ctx.cap) <= 0.0:
-        return None
     n = int(q.shape[2])
-    if (key_order_from % 64) != 0 or key_order_from >= n or (n - int(key_order_from)) <= chunk_tokens * 4:
+    if (key_order_from % 64) != 0 or skip_reason(plan, ctx, n, key_order_from, chunk_tokens):
         return None
     lib = _load_lib(q.device)
     if lib is None or _get_group_api() is None:

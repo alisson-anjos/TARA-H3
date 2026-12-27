@@ -71,13 +71,11 @@ def supports_spark(q):
 
 
 def supports_pruning(q):
+    """Ask the loaded binary, not only the Python API: an older one reads the pruning flag as preserve_mass."""
     if not supports_spark(q):
         return False
-    api = api_for(q)
-    if api is None:
-        return False
-    sol_fn = getattr(api, 'sol_attn', None)
-    return sol_fn is not None and 'temporal_pruning_chunk' in inspect.signature(sol_fn).parameters
+    check = getattr(api_for(q), 'supports_temporal_pruning', None)
+    return callable(check) and bool(check(q.device))
 
 
 def run(kind, q, k, v, plan, ctx, **kwargs):

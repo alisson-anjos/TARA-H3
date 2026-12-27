@@ -38,17 +38,11 @@ def attention(q, k, v, plan, ctx, *, tau=1.3, token_aug=0, sink_q=(0, 0), spark_
         extra_native = {'preserve_mass': True, 'mass_log': float(mass_log)} if preserve_mass else {}
         if spark_attn and temporal_pruning != 'off':
             chunk = pruned_kernel.chunk_for(temporal_pruning)
-            if chunk:
-                supports_pruning = getattr(native_kernel, 'supports_pruning', None)
-                if callable(supports_pruning) and supports_pruning(q):
+            reason = pruned_kernel.skip_reason(plan, ctx, q.shape[2], key_order_from, chunk)
+            if reason is None:
+                if native_kernel.supports_pruning(q):
                     extra_native['temporal_pruning_chunk'] = chunk
-                    if (
-                        getattr(plan, 'frames', 0) >= pruned_kernel.MIN_FRAMES
-                        and ctx.strength > 0
-                        and ctx.cap > 0
-                        and (q.shape[2] - key_order_from) > chunk * 4
-                        and not getattr(plan, '_pruned_active_logged', False)
-                    ):
+                    if not getattr(plan, '_pruned_active_logged', False):
                         print(
                             f'[TARA-H3] temporal pruning ACTIVE: mode={temporal_pruning}, chunk={chunk}, '
                             f'frames={plan.frames}, N={q.shape[2]} (far-field <Video 1> summary folding).',
@@ -64,6 +58,10 @@ def attention(q, k, v, plan, ctx, *, tau=1.3, token_aug=0, sink_q=(0, 0), spark_
                     )
                     if pruned is not None:
                         return pruned
+                    reason = 'the installed temporal kernel has no pruning for this GPU and system'
+            if reason and not getattr(plan, '_pruned_skip_logged', False):
+                pruned_kernel.log_skipped(reason)
+                plan._pruned_skip_logged = True
         if spark_attn:
             native = native_kernel.run('spark',q,k,v,plan,ctx,tau=tau,token_aug=0,sink_q=sink_q,
                                        topk_ratio=float(topk_ratio),key_order_from=key_order_from,**extra_native)

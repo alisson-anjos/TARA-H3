@@ -41,6 +41,8 @@ Why the gain is small: TARA always computes the reference tokens in full, and wi
 
 ## Temporal pruning for long clips (spark-attn)
 
+> **Experimental.** The end-to-end numbers come from three clips on one RTX 5090, and only one of them is long: a calm 10 s scene. Long clips with fast motion are not tested. The kernel that TARA downloads automatically does not include pruning yet.
+
 With standard `spark-attn`, the target tokens are grouped globally across the whole video (`sol_key_order`), so every 64-query tile mixes queries from many different timestamps. Because of that, almost every motion-reference frame `<Video 1>` can still be relevant to at least one query in the tile, forcing the exact loop to walk through nearly all `<Video 1>` blocks on every query tile.
 
 The optional **`temporal_pruning`** setting (off by default, under advanced options on **TARA-H3 Temporal Alignment**) removes that bottleneck in two steps:
@@ -56,7 +58,8 @@ The optional **`temporal_pruning`** setting (off by default, under advanced opti
   - target tokens after the sink prefix are `<= chunk_tokens * 4`,
   - `strength == 0` or `max_penalty == 0`,
   - per-key biases are active (e.g. Reference Attention Binding or Token Weight Editor), or
-  - the loaded `comfy-kitchen` temporal kernel does not yet advertise pruning support (and no local sidecar binary is present).
+  - the loaded `comfy-kitchen` temporal kernel does not report pruning support (and no local sidecar binary is present).
+- When pruning is on but cannot run, the console prints `temporal pruning NOT used:` with the reason; when it runs, it prints `temporal pruning ACTIVE`.
 - All 9 compatibility modes verified against the production `6eba2cd` SM120 kernel (`max_abs=0.0` whenever pruning is off, `key_bias != None`, `dense`, `sol`, `kitchen full`, `sink_q=(0,8)`, `strength=0`, or `cap=0`).
 
 ### Measured speedup (RTX 5090, Linux SM120)
@@ -76,8 +79,8 @@ Real end-to-end ComfyUI runs (`sparse_attention = use connected`, `keep_percent 
 
 | Video | `6eba2cd` (prod) | `temporal_pruning` | Speedup | Visual / Pixel check |
 |---|---:|---:|---:|---|
-| 10 s (243 f, 1472 × 832) | 32.72 s/it | **22.39 s/it** | **1.46×** | Same sharpness across 0–10 s, no ghosting (`MAE=12.31`, `PSNR=21.76 dB`) |
-| 5 s (124 f, 1472 × 832) | 10.97 s/it | 8.89–8.91 s/it\* | **~1.23×\*** | Same sharpness (`MAE=6.17`, `PSNR=26.93 dB`) |
+| 10 s (243 f, 1472 × 832) | 32.72 s/it | **22.39 s/it** | **1.46×** | No visible loss in the frames we compared, one calm scene (`MAE=12.31`, `PSNR=21.76 dB`) |
+| 5 s (124 f, 1472 × 832) | 10.97 s/it | 8.89–8.91 s/it\* | **~1.23×\*** | Not compared in motion (`MAE=6.17`, `PSNR=26.93 dB`) |
 | Dance (39 f, 1536 × 864) | 2.64 s/it | 2.65 s/it | 1.00× | **Bit-exact auto-skip** (`MAE=0.00/255`, `max_diff=0.0`) |
 
 *\*Clean steady steps 3 and 5 were 8.89 s and 8.91 s; step 4 hit a transient 35.7 s host stall (median 11.08 s).*
@@ -85,9 +88,9 @@ Real end-to-end ComfyUI runs (`sparse_attention = use connected`, `keep_percent 
 ### Quality and hardware notes
 
 - Use **`keep_percent >= 20 %`** for clean quality; very aggressive `keep_percent` (e.g. 5 %) introduces sparse-routing artifacts in both baseline and pruned spark-attn.
-- Pixel differences on pruned runs (`PSNR ~22–27 dB`) come from chunked key grouping shifting micro-positions across long clips; 1:1 crop inspection shows matching detail on faces, hair, clothing, and background textures.
+- Pixel differences on pruned runs (`PSNR ~22–27 dB`) mean that the result is a different video, not the same pixels. In the 10 s scene, 1:1 crops at three moments showed similar detail on faces, hair and clothing. That is not a general quality guarantee.
 - With pruning active against an exact FP32 dense reference on localized-patch inputs: `cos = 0.999940` overall and `0.999700` on patches.
-- Tested on **RTX 5090 (Linux SM120)** only. It requires the updated `comfy-kitchen` temporal kernel (`feat/h3-temporal-pruning`); without it, `temporal_pruning` falls back silently to standard `spark-attn`.
+- Tested on **RTX 5090 (Linux SM120)** only. It requires the updated `comfy-kitchen` temporal kernel (`feat/h3-temporal-pruning`); without it, TARA runs standard `spark-attn` and says so in the console.
 
 **Quality cost.** Average error against an exact 64-bit calculation at 288 × 512, `reference_mass` 1.0 (lower is better):
 
