@@ -50,6 +50,10 @@ def skip_reason(plan, ctx, rows, key_order_from, chunk_tokens):
     return None
 
 
+def sidecar_ready(q):
+    return q.device.type == 'cuda' and _load_lib(q.device) is not None and _get_group_api() is not None
+
+
 def log_skipped(reason):
     print(f'[TARA-H3] temporal pruning NOT used: {reason}. The standard kernel runs instead.', flush=True)
 

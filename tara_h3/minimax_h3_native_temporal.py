@@ -392,6 +392,13 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
             q, k, v = [x.view(x.shape[0], x.shape[1], heads, -1).transpose(1, 2) for x in (q,k,v)]
         chosen = backend
         reason = None
+        prune_blocked = None
+        if temporal_pruning != PRUNING_MODES[0]:
+            if reference_biases:
+                prune_blocked = 'prompt or reference weights are active'
+            elif backend != SOL_BACKEND or not sparse_compat.is_spark(sparse_patch):
+                prune_blocked = 'it needs a connected Model Sparse Attention node set to spark-attn, and sparse_attention not set to off'
+        pruning = False  # pruning asked for and possible: spark-attn runs without competing with the other kernels
         if backend == SOL_BACKEND:
             options = kwargs.get('transformer_options') or {}
             is_spark = sparse_compat.is_spark(sparse_patch)
@@ -409,13 +416,16 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
                 sparse_patch.log_once(('temporal_dense', n, reason), f'temporal dense fallback: {reason}')
                 chosen = dense_backend
             else:
+                if temporal_pruning != PRUNING_MODES[0] and prune_blocked is None:
+                    prune_blocked = sol.pruning_blocked(q, plan, ctx, temporal_pruning)
+                    pruning = prune_blocked is None
                 def sparse_attention():
                     _, sink_q = sparse_patch.sinks(options, n)
                     return sol.attention(q,k,v,plan,ctx,tau=sparse_patch.tau,
                                          token_aug=0 if is_spark else sparse_patch.extra_tokens,sink_q=sink_q,
                                          spark_attn=is_spark,topk_ratio=float(sparse_patch.topk_ratio) if is_spark else 0.0,
                                          preserve_mass=preserve_mass,mass_log=mass_log,
-                                         temporal_pruning=temporal_pruning)
+                                         temporal_pruning=temporal_pruning if pruning else PRUNING_MODES[0])
         def kitchen_full():
             # Every key exact: same precision as sage fused, without Triton or SageAttention.
             if preserve_plan(plan):
@@ -426,7 +436,7 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
             if full is None:
                 raise RuntimeError('needs the Comfy Kitchen temporal kernel')
             return full
-        measured = (auto_sparse and backend == SOL_BACKEND) or (auto_dense and chosen == BACKENDS[4])
+        measured = (auto_sparse and backend == SOL_BACKEND and not pruning) or (auto_dense and chosen == BACKENDS[4])
         if measured and dense_backend == BACKENDS[4] and not reference_biases:
             chain = {'sage fused': BACKENDS[4], 'sage partitions': BACKENDS[3], 'flash partitions': BACKENDS[0]}
             candidates = [
@@ -457,7 +467,7 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
             # Chosen by the user, not measured: tell the panel, or it keeps showing the previous run.
             report(dict(phase='kernels', rows=n, kernels=[dict(
                 name=sparse_name if chosen == SOL_BACKEND else chosen, ms=None, extra_mb=None, used=True,
-                note='forced by sparse_attention' if chosen == SOL_BACKEND else 'not measured')]))
+                note='forced by temporal_pruning' if pruning and auto_sparse else 'forced by sparse_attention' if chosen == SOL_BACKEND else 'not measured')]))
         if timing:
             if reason is not None:
                 sparse_name = 'spark-attn' if (sparse_patch is not None and sparse_compat.is_spark(sparse_patch)) else 'sol-attn'
@@ -471,11 +481,8 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
                 display_backend='auto: sage fused (no Kitchen one-pass binary for this GPU)'
             elif chosen==AUGMENTED and getattr(plan, 'prefer_fused', False) and fused is not None:
                 display_backend='sage fused, per-row times (token drop)'
-            if temporal_pruning != PRUNING_MODES[0]:  # spark-attn itself reports what it does
-                if reference_biases:
-                    log_skipped('prompt or reference weights are active')
-                elif chosen != SOL_BACKEND or not sparse_compat.is_spark(sparse_patch):
-                    log_skipped(f'it needs spark-attn, and this attention uses {display_backend}')
+            if temporal_pruning != PRUNING_MODES[0] and not pruning:
+                log_skipped(prune_blocked or reason)
             print(f'[TARA-H3] first attention starting: backend={display_backend}, Q={tuple(q.shape)}, dtype={q.dtype}',flush=True)
             if q.is_cuda: torch.cuda.synchronize(q.device)
             started=time.perf_counter()
@@ -963,7 +970,7 @@ class TARAH3TemporalAlignment:
                     'tooltip': 'What to do with a connected Model Sparse Attention node. Sparse attention skips part of the attention: with TARA it is only a little faster, only on larger videos, and it changes the result. auto: use it only when it is at least 20% faster than full attention on this GPU (measured once, see the panel). use connected: always use it. off (dense): never use it. No effect when no sparse node is connected. One sparse node is enough: with several, the last one is used and the others are ignored. Numbers: docs/ATTENTION_KERNELS.md'}),
                 'reference_frames': ('IMAGE', {'tooltip':'The frames of the motion video, the same ones connected to Reference to Video as <Video N>. Only needed for reference_token_drop.'}),
                 'temporal_pruning': (PRUNING_MODES, {'default': PRUNING_MODES[0], 'advanced': True,
-                    'tooltip': 'Experimental speedup for long clips (24 latent frames or more) with spark-attn: distant moments of the motion video are read through summaries. It changes the result, and fast motion is not tested yet. off (default): standard kernel. auto (balanced 4096): 1.46x faster in one 10 s test on an RTX 5090. fast (2048): slightly faster. When it cannot run, the console says why. Details: docs/ATTENTION_KERNELS.md'})}}
+                    'tooltip': 'Experimental speedup for long clips (24 latent frames or more) with spark-attn: distant moments of the motion video are read through summaries. While it can run, spark-attn is used even with sparse_attention on auto. Needs a connected spark-attn node. It changes the result, and fast motion is not tested yet. off (default): standard kernel. auto (balanced 4096): 1.46x faster in one 10 s test on an RTX 5090. fast (2048): slightly faster. When it cannot run, the console says why. Details: docs/ATTENTION_KERNELS.md'})}}
     RETURN_TYPES = ('MODEL',)
     FUNCTION = 'apply'
     CATEGORY = 'TARA-H3'

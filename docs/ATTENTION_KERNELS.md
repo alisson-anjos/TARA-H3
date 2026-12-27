@@ -59,6 +59,7 @@ The optional **`temporal_pruning`** setting (off by default, under advanced opti
   - `strength == 0` or `max_penalty == 0`,
   - per-key biases are active (e.g. Reference Attention Binding or Token Weight Editor), or
   - the loaded `comfy-kitchen` temporal kernel does not report pruning support (and no local sidecar binary is present).
+- When pruning is on and can run, TARA uses `spark-attn` directly, also with `sparse_attention = auto`: the kernels are not measured. When it cannot run, `auto` chooses as usual. `off (dense)` always wins.
 - When pruning is on but cannot run, the console prints `temporal pruning NOT used:` with the reason; when it runs, it prints `temporal pruning ACTIVE`.
 - All 9 compatibility modes verified against the production `6eba2cd` SM120 kernel (`max_abs=0.0` whenever pruning is off, `key_bias != None`, `dense`, `sol`, `kitchen full`, `sink_q=(0,8)`, `strength=0`, or `cap=0`).
 
