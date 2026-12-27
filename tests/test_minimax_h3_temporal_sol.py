@@ -189,3 +189,38 @@ def test_vsa_under_another_sparse_node_is_still_rejected():
  ns,make=load_sparse_factories()
  override=ns['make_attention_override'](make(),ns['make_attention_override'](make(vsa=True),None))
  with pytest.raises(ValueError,match='only sol-attn and spark-attn'):compat.selection({'optimized_attention_override':override})
+
+
+def test_temporal_pruning_widget_and_validation():
+ import minimax_h3_native_temporal as nt
+ opt=nt.TARAH3TemporalAlignment.INPUT_TYPES()['optional']
+ assert list(opt.keys())[-1]=='temporal_pruning'
+ choices,meta=opt['temporal_pruning']
+ assert choices==['off','auto (balanced 4096)','fast (2048)']
+ assert meta['default']=='off' and meta['advanced'] is True
+ with pytest.raises(ValueError,match='temporal_pruning'):
+  nt.patch_temporal_model(None,temporal_pruning='invalid-mode')
+
+
+def test_temporal_pruning_forwarding_and_fallback(monkeypatch):
+ torch.manual_seed(14);frames,sf,tf=4,2,3;n=32
+ pos=torch.zeros(n,3,dtype=torch.float64)
+ times=torch.tensor([0,1,2,3],dtype=torch.float64)*5/3
+ pos[4:12,0]=times.repeat_interleave(sf);pos[16:28,0]=times.repeat_interleave(tf)
+ source=torch.zeros(n,dtype=torch.bool);source[4:12]=True
+ target=torch.zeros(n,dtype=torch.bool);target[16:28]=True
+ plan=fast.make_plan(pos,source,target,2.,.2,.25,6.)
+ ctx=core.TemporalContext(pos[:,0].float()[None]/40,source[None],target[None],torch.ones(1,n,dtype=torch.bool),2.,.2,.25,6.)
+ q,k,v=[torch.randn(1,2,n,128) for _ in range(3)]
+ seen=[]
+ monkeypatch.setattr(sol.native_kernel,'supports_pruning',lambda _q:True)
+ monkeypatch.setattr(sol.native_kernel,'run',lambda kind,*a,**kw:(seen.append((kind,kw)),torch.zeros_like(q))[1])
+ sol.attention(q,k,v,plan,ctx,tau=1.3,spark_attn=True,topk_ratio=0.2,temporal_pruning='auto (balanced 4096)')
+ assert seen[-1][0]=='spark' and seen[-1][1]['temporal_pruning_chunk']==4096
+ sol.attention(q,k,v,plan,ctx,tau=1.3,spark_attn=True,topk_ratio=0.2,temporal_pruning='off')
+ assert 'temporal_pruning_chunk' not in seen[-1][1]
+ # When native extension lacks pruning support, sidecar returning None falls through cleanly.
+ monkeypatch.setattr(sol.native_kernel,'supports_pruning',lambda _q:False)
+ monkeypatch.setattr(sol.pruned_kernel,'run_spark',lambda *a,**kw:None)
+ sol.attention(q,k,v,plan,ctx,tau=1.3,spark_attn=True,topk_ratio=0.2,temporal_pruning='fast (2048)')
+ assert seen[-1][0]=='spark' and 'temporal_pruning_chunk' not in seen[-1][1]

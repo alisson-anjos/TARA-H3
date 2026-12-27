@@ -70,6 +70,16 @@ def supports_spark(q):
     return sol_fn is not None and 'key_order_from' in inspect.signature(sol_fn).parameters
 
 
+def supports_pruning(q):
+    if not supports_spark(q):
+        return False
+    api = api_for(q)
+    if api is None:
+        return False
+    sol_fn = getattr(api, 'sol_attn', None)
+    return sol_fn is not None and 'temporal_pruning_chunk' in inspect.signature(sol_fn).parameters
+
+
 def run(kind, q, k, v, plan, ctx, **kwargs):
     api = api_for(q)
     if api is None:

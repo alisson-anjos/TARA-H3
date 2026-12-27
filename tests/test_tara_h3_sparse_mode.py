@@ -38,7 +38,7 @@ def test_unknown_mode():
 
 def test_new_input_keeps_saved_widget_order():
     names = [n for n in nt.TARAH3TemporalAlignment.INPUT_TYPES()['optional'] if n != 'reference_frames']
-    assert names[-2:] == ['reference_mass', 'sparse_attention']
+    assert names[-3:] == ['reference_mass', 'sparse_attention', 'temporal_pruning']
 
 
 def boom(*a, **k):

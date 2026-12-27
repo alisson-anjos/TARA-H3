@@ -37,6 +37,13 @@ try:
 except ImportError:
     import minimax_h3_temporal_probe as probe
 try:
+    from .minimax_h3_temporal_pruned import PRUNING_MODES
+except ImportError:
+    try:
+        from minimax_h3_temporal_pruned import PRUNING_MODES
+    except ImportError:
+        PRUNING_MODES = ['off']
+try:
     from . import minimax_h3_temporal_triton as fused
 except ImportError:
     try:
@@ -322,7 +329,7 @@ def _is_kernel_error(exc):
     return isinstance(exc, (ImportError, RuntimeError, OSError)) or type(exc).__module__.startswith('triton')
 
 
-def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_first=False, sparse_patch=None, dense_backend=None, reference_biases=None, blocks=(0, 10**6), failed=None, auto_sparse=False, auto_dense=False, report=None, live=None, activity=None, used=None):
+def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_first=False, sparse_patch=None, dense_backend=None, reference_biases=None, blocks=(0, 10**6), failed=None, auto_sparse=False, auto_dense=False, report=None, live=None, activity=None, used=None, temporal_pruning=PRUNING_MODES[0]):
     used = {} if used is None else used
     def count(name):  # which attention really ran, for the metrics
         used[name] = used.get(name, 0)+1
@@ -407,7 +414,8 @@ def attention_override(ctx, previous=None, backend=BACKENDS[1], plan=None, log_f
                     return sol.attention(q,k,v,plan,ctx,tau=sparse_patch.tau,
                                          token_aug=0 if is_spark else sparse_patch.extra_tokens,sink_q=sink_q,
                                          spark_attn=is_spark,topk_ratio=float(sparse_patch.topk_ratio) if is_spark else 0.0,
-                                         preserve_mass=preserve_mass,mass_log=mass_log)
+                                         preserve_mass=preserve_mass,mass_log=mass_log,
+                                         temporal_pruning=temporal_pruning)
         def kitchen_full():
             # Every key exact: same precision as sage fused, without Triton or SageAttention.
             if preserve_plan(plan):
@@ -593,8 +601,9 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
                          structure_guidance=1.0, structure_sigma_min=0.0, bias_block_start=0, bias_block_end=10**6, bias_sigma_min=0.0,
                          strength_scale=STRENGTH_SCALES[0], token_drop_share=0.0, reference_frames=None,
                          reference_mode=REFERENCE_MODES[0], reference_mass=1.0,
-                         sparse_attention=SPARSE_MODES[1], watched=None):
+                         sparse_attention=SPARSE_MODES[1], watched=None, temporal_pruning=PRUNING_MODES[0]):
     if sparse_attention not in SPARSE_MODES: raise ValueError('Unknown sparse_attention mode')
+    if temporal_pruning not in PRUNING_MODES: raise ValueError('Unknown temporal_pruning mode')
     if not 0.0 <= token_drop_share < 1.0: raise ValueError('reference_token_drop must be in [0, 1)')
     if token_drop_share > 0 and reference_frames is None:
         raise ValueError('reference_token_drop needs reference_frames: connect the same frames that go into Reference to Video as <Video N>.')
@@ -621,7 +630,7 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
         raise RuntimeError("This PyTorch build lacks native FlashAttention with LSE. Update PyTorch or select flex (original).")
     cfg = core.options(dict(native_temporal_alignment=True, native_temporal_strength=strength,
                             native_temporal_window_seconds=window, native_temporal_falloff_seconds=falloff,
-                            native_temporal_max_penalty=cap))
+                            native_temporal_max_penalty=cap, native_temporal_pruning=temporal_pruning))
     if isinstance(video_index, bool) or not isinstance(video_index, int) or video_index < 1:
         raise ValueError('motion_video_index must be a positive integer')
     if model is None:
@@ -842,7 +851,8 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
                                                                     auto_sparse=sparse_attention == SPARSE_MODES[0],
                                                                     auto_dense=backend == AUTO, report=telemetry,
                                                                     live=live if telemetry and 'live' not in failed_backends else None,
-                                                                    activity=activity, used=used)
+                                                                    activity=activity, used=used,
+                                                                    temporal_pruning=temporal_pruning)
         copied = dict(args, c=dict(conds, minimax_payload=dict(payload, layout=model_native if native_rope else layout), transformer_options=to))
         if not logged[0]:
             rows = int(source.sum()) // max(frames, 1)
@@ -908,7 +918,8 @@ def patch_temporal_model(model, video_index=1, strength=2.0, window=0.2, falloff
     run_metrics.install(patched, telemetry, used, dict(
         strength=strength, reference_mode=reference_mode, reference_mass=reference_mass, attention_backend=backend,
         sparse_attention=sparse_attention, blocks=[bias_block_start, min(bias_block_end, len(getattr(net, 'blocks', ()))-1)],
-        reference_token_drop=token_drop_share, structure_guidance=structure_guidance))
+        reference_token_drop=token_drop_share, structure_guidance=structure_guidance,
+        temporal_pruning=temporal_pruning))
     patched.model_options[MARKER] = dict(version=core.VERSION, video_index=video_index, backend=backend, **cfg)
     return patched
 
@@ -945,7 +956,9 @@ class TARAH3TemporalAlignment:
                 'reference_mass': ('FLOAT', {'default': 1.0, 'min': 0.05, 'max': 4.0, 'step': 0.05, 'tooltip': 'redistribute only: share of attention the output gives the motion video, relative to native H3 (1 = native). Lower = follows the prompt/LoRA more and copies the video less; the timing still comes from the bias.'}),
                 'sparse_attention': (SPARSE_MODES, {'default': SPARSE_MODES[0], 'advanced': True,
                     'tooltip': 'What to do with a connected Model Sparse Attention node. Sparse attention skips part of the attention: with TARA it is only a little faster, only on larger videos, and it changes the result. auto: use it only when it is at least 20% faster than full attention on this GPU (measured once, see the panel). use connected: always use it. off (dense): never use it. No effect when no sparse node is connected. One sparse node is enough: with several, the last one is used and the others are ignored. Numbers: docs/ATTENTION_KERNELS.md'}),
-                'reference_frames': ('IMAGE', {'tooltip':'The frames of the motion video, the same ones connected to Reference to Video as <Video N>. Only needed for reference_token_drop.'})}}
+                'reference_frames': ('IMAGE', {'tooltip':'The frames of the motion video, the same ones connected to Reference to Video as <Video N>. Only needed for reference_token_drop.'}),
+                'temporal_pruning': (PRUNING_MODES, {'default': PRUNING_MODES[0], 'advanced': True,
+                    'tooltip': 'Experimental SM120 Spark-Attn speedup for long clips (>= 24 latent frames): folds far-field <Video 1> frames through summary keys using local chunked key grouping. off (default): unchanged standard kernel. auto (balanced 4096): ~1.46x faster end-to-end on 10s (keep=20%) with matching visual sharpness. fast (2048): slightly faster on long clips. Automatically skips short clips. Details: docs/ATTENTION_KERNELS.md'})}}
     RETURN_TYPES = ('MODEL',)
     FUNCTION = 'apply'
     CATEGORY = 'TARA-H3'
@@ -957,7 +970,7 @@ class TARAH3TemporalAlignment:
     def apply(self, model, motion_video_index=1, strength=2.0, window_seconds=0.2, falloff_seconds=0.25, max_penalty=6.0, attention_backend=AUTO, unique_id=None,
               structure_guidance=1.0, structure_sigma_min=0.0, strength_scale=STRENGTH_SCALES[0], bias_preset='full', bias_block_start=0, bias_block_end=99, bias_sigma_min=0.0,
               reference_token_drop=0.0, reference_frames=None, reference_mode=REFERENCE_MODES[2], reference_mass=1.0,
-              sparse_attention=SPARSE_MODES[0]):
+              sparse_attention=SPARSE_MODES[0], temporal_pruning=PRUNING_MODES[0]):
         if BIAS_PRESETS.get(bias_preset) is not None:
             bias_block_start, bias_block_end, bias_sigma_min = BIAS_PRESETS[bias_preset]
         def report(data):
@@ -974,7 +987,8 @@ class TARAH3TemporalAlignment:
                                      strength_scale=strength_scale, token_drop_share=reference_token_drop,
                                      reference_frames=reference_frames, reference_mode=reference_mode, reference_mass=reference_mass,
                                      sparse_attention=sparse_attention,
-                                     watched=lambda: str(unique_id) in block_activity.WATCHED),)
+                                     watched=lambda: str(unique_id) in block_activity.WATCHED,
+                                     temporal_pruning=temporal_pruning),)
 
 NODE_CLASS_MAPPINGS = {'TARAH3TemporalAlignment': TARAH3TemporalAlignment}
 NODE_DISPLAY_NAME_MAPPINGS = {'TARAH3TemporalAlignment': 'TARA-H3 Temporal Alignment'}
